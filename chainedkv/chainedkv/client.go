@@ -1,4 +1,4 @@
-package tracing
+package chainedkv
 
 type ClientConfig struct {
 	ClientID              string
