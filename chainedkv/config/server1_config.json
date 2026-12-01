@@ -5,7 +5,7 @@
   "ServerServerAddr": "127.0.0.4325",
   "ServerListenAddr": "127.0.0.1:4323",
   "ClientListenAddr": "127.0.0.1:4324",
-  "TracingServerAddr": "127.0.0.1:6667",
+  "TracingServerAddr": "127.0.0.1:6666",
   "Secret": "",
   "TracingIdentity": "server1"
 }

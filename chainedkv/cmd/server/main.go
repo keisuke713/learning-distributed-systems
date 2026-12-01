@@ -9,7 +9,7 @@ import (
 
 func main() {
 	var config chainedkv.ServerConfig
-	util.ReadJSONConfig("config/server_config.json", &config)
+	util.ReadJSONConfig("config/server1_config.json", &config)
 	stracer := tracing.NewTracer(tracing.TracerConfig{
 		ServerAddress:  config.TracingServerAddr,
 		TracerIdentity: config.TracingIdentity,
