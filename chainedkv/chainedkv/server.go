@@ -160,13 +160,13 @@ type Server struct {
 	clientListener   net.Listener
 	// clientごとにkervalueを持つ
 	keyValue map[string]map[string]string
-	latestID map[string]uint32
+	opID     map[string]uint32
 }
 
 func NewServer() *Server {
 	return &Server{
 		keyValue: make(map[string]map[string]string),
-		latestID: make(map[string]uint32),
+		opID:     make(map[string]uint32),
 	}
 }
 
@@ -192,62 +192,67 @@ func (s *Server) Start(serverId uint8, coordAddr string, serverAddr string, serv
 				log.Fatal(err)
 			}
 			// requestごとにスレッドを作り対応する
-			go func(conn net.Conn) {
-				var (
-					buf     *bytes.Buffer = &bytes.Buffer{}
-					decoder               = gob.NewDecoder(buf)
-				)
-				b := make([]byte, 1024)
-				_, err := conn.Read(b)
-				if err != nil {
-					log.Fatal(err)
-				}
-				buf.Write(b)
-				var req ServerRequest
-				if err := decoder.Decode(&req); err != nil {
-					log.Fatal(err)
-				}
-				// まだ一度も値をputしていない場合mapを初期化する
-				if _, ok := s.keyValue[req.ClientID]; !ok {
-					s.keyValue[req.ClientID] = make(map[string]string)
-				}
-
-				s.latestID[req.ClientID] += 1
-
-				buf.Reset()
-				encoder := gob.NewEncoder(buf)
-				if err := encoder.Encode(s.latestID[req.ClientID]); err != nil {
-					log.Fatal(err)
-				}
-				_, err = conn.Write(buf.Bytes())
-				if err != nil {
-					log.Fatal(err)
-				}
-				// key-valueをメモリに保存してクライアントに完了通知を行う
-				// 親のgorouineが終わる時点でおそらくconnectionも切れるので、引数として渡す
-				go func(kv map[string]string, opId uint32, key, value string, conn net.Conn) {
-					defer conn.Close()
-					// TODO: ロックの検討
-					kv[req.Key] = req.Value
-
-					buf.Reset()
-					encoder := gob.NewEncoder(buf)
-					res := ResultStruct{
-						OpId: opId,
-						// tmp
-						GId:    65536,
-						Result: value,
-					}
-					if err := encoder.Encode(res); err != nil {
-						log.Fatal(err)
-					}
-					_, err = conn.Write(buf.Bytes())
-					if err != nil {
-						log.Fatal(err)
-					}
-				}(s.keyValue[req.ClientID], s.latestID[req.ClientID], req.Key, req.Value, conn)
-			}(conn)
+			go s.handleClientConnection(conn)
 		}
 	}()
 	return nil
+}
+
+func (s *Server) handleClientConnection(conn net.Conn) {
+	var (
+		buf     *bytes.Buffer = &bytes.Buffer{}
+		decoder               = gob.NewDecoder(buf)
+	)
+	// requestの読み取り
+	b := make([]byte, 1024)
+	_, err := conn.Read(b)
+	if err != nil {
+		log.Fatal(err)
+	}
+	buf.Write(b)
+	var req ServerRequest
+	if err := decoder.Decode(&req); err != nil {
+		log.Fatal(err)
+	}
+	// まだ一度も値をputしていない場合mapを初期化する
+	if _, ok := s.keyValue[req.ClientID]; !ok {
+		s.keyValue[req.ClientID] = make(map[string]string)
+	}
+
+	s.opID[req.ClientID] += 1
+
+	buf.Reset()
+	encoder := gob.NewEncoder(buf)
+	if err := encoder.Encode(s.opID[req.ClientID]); err != nil {
+		log.Fatal(err)
+	}
+	_, err = conn.Write(buf.Bytes())
+	if err != nil {
+		log.Fatal(err)
+	}
+	// key-valueをメモリに保存してクライアントに完了通知を行う
+	// 親のgorouineが終わる時点でおそらくconnectionも切れるので、引数として渡す
+	go s.putKeyValueAndNotify(req.ClientID, req.Key, req.Value, conn)
+}
+
+func (s *Server) putKeyValueAndNotify(clientId string, key, value string, conn net.Conn) {
+	defer conn.Close()
+	// TODO: ロックの検討
+	s.keyValue[clientId][key] = value
+
+	buf := &bytes.Buffer{}
+	encoder := gob.NewEncoder(buf)
+	res := ResultStruct{
+		OpId: s.opID[clientId],
+		// tmp
+		GId:    65536,
+		Result: value,
+	}
+	if err := encoder.Encode(res); err != nil {
+		log.Fatal(err)
+	}
+	_, err := conn.Write(buf.Bytes())
+	if err != nil {
+		log.Fatal(err)
+	}
 }
