@@ -135,6 +135,44 @@ func (d *KVS) Get(tracer *tracing.Tracer, clientId string, key string) (uint32, 
 // The returned value must be delivered asynchronously via the notify-channel channel returned in the Start call.
 func (d *KVS) Put(tracer *tracing.Tracer, clientId string, key string, value string) (uint32, error) {
 	// headのipaddressを取得
+	serverAddr := d.fetchHeadServerAddr()
+	log.Printf("server listen addr: %s\n", serverAddr)
+	// headに対してdialを行う
+	conn, err := net.Dial("tcp", serverAddr)
+	if err != nil {
+		return 0, fmt.Errorf("oh dear god: %s\n", err.Error())
+	}
+	err = d.sendPutRequest(conn, clientId, key, value)
+	if err != nil {
+		return 0, err
+	}
+
+	b := make([]byte, 1024)
+	_, err = conn.Read(b)
+	if err != nil {
+		return 0, err
+	}
+	buf := &bytes.Buffer{}
+	buf.Write(b)
+	decoder := gob.NewDecoder(buf)
+	var objID uint
+	if err := decoder.Decode(&objID); err != nil {
+		return 0, err
+	}
+	// 非同期でputの結果が返ってくるのでコネクションを閉じずに待つ
+	// 親のgorouineが終わる時点でおそらくconnectionも切れるので、引数として渡す
+	go d.receivePutResultAndNotify(conn)
+	return uint32(objID), nil
+}
+
+// Stop Stops the KVS instance from communicating with the KVS and from delivering any results via the notify-channel.
+// This call always succeeds.
+func (d *KVS) Stop() {
+	return
+}
+
+// putの際はheadに対してリクエストを送信するのでcoordに対して問い合わせを行う
+func (d *KVS) fetchHeadServerAddr() string {
 	_, err := d.coordConn.Write([]byte("from kvs"))
 	if err != nil {
 		log.Fatal(err)
@@ -144,72 +182,49 @@ func (d *KVS) Put(tracer *tracing.Tracer, clientId string, key string, value str
 	if err != nil {
 		log.Fatal(err)
 	}
-	serverAddr := string(b[:n])
-	log.Printf("server listen addr: %s\n", serverAddr)
-	// headに対してdialを行う
-	conn, err := net.Dial("tcp", serverAddr)
-	if err != nil {
-		return 0, fmt.Errorf("oh dear god: %s\n", err.Error())
-	}
+	return string(b[:n])
+}
+
+func (d *KVS) sendPutRequest(conn net.Conn, clientId, key, value string) error {
 	var (
 		buf     *bytes.Buffer = &bytes.Buffer{}
 		encoder               = gob.NewEncoder(buf)
 	)
 	req := chainedkv.ServerRequest{
-		ClientID: d.clientId,
+		ClientID: clientId,
 		Type:     chainedkv.PutRequestType,
 		Key:      key,
 		Value:    value,
 	}
 	if err := encoder.Encode(req); err != nil {
-		return 0, err
+		return err
 	}
-	_, err = conn.Write(buf.Bytes())
-	if err != nil {
-		return 0, err
-	}
-
-	b = make([]byte, 1024)
-	n, err = conn.Read(b)
-	if err != nil {
-		return 0, err
-	}
-	buf.Reset()
-	buf.Write(b)
-	decoder := gob.NewDecoder(buf)
-	var objID uint
-	if err := decoder.Decode(&objID); err != nil {
-		return 0, err
-	}
-	// 非同期でputの結果が返ってくるのでコネクションを閉じずに待つ
-	// 親のgorouineが終わる時点でおそらくconnectionも切れるので、引数として渡す
-	go func(conn net.Conn) {
-		defer conn.Close()
-		b := make([]byte, 1024)
-		log.Println("wait goroutine response")
-		_, err := conn.Read(b)
-		if err != nil {
-			log.Println("oop")
-			log.Fatal(err)
-		}
-		var (
-			buf     *bytes.Buffer = &bytes.Buffer{}
-			decoder               = gob.NewDecoder(buf)
-			res     ResultStruct
-		)
-		buf.Write(b)
-		if err := decoder.Decode(&res); err != nil {
-			log.Fatal(err)
-		}
-		log.Printf("in goroutine: msg: %+v\n", res)
-		d.notifyCh <- res
-
-	}(conn)
-	return uint32(objID), nil
+	_, err := conn.Write(buf.Bytes())
+	return err
 }
 
-// Stop Stops the KVS instance from communicating with the KVS and from delivering any results via the notify-channel.
-// This call always succeeds.
-func (d *KVS) Stop() {
-	return
+// putは非同期なので結果を別で受信する
+func (d *KVS) receivePutResultAndNotify(conn net.Conn) {
+	defer conn.Close()
+	b := make([]byte, 1024)
+	log.Println("wait goroutine response")
+	_, err := conn.Read(b)
+	if err != nil {
+		log.Println("oop")
+		log.Fatal(err)
+	}
+	var (
+		buf     *bytes.Buffer = &bytes.Buffer{}
+		decoder               = gob.NewDecoder(buf)
+		res     ResultStruct
+	)
+	buf.Write(b)
+	if err := decoder.Decode(&res); err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("in goroutine: msg: %+v\n", res)
+	d.notifyCh <- res
+	// TODO
+	// 今回のput以外の結果が返ってきた時discardする
+	// for文にしておく
 }
