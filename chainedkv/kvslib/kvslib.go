@@ -133,19 +133,7 @@ func (d *KVS) Get(tracer *tracing.Tracer, clientId string, key string) (uint32, 
 	if err != nil {
 		return 0, fmt.Errorf("oh dear god: %s\n", err.Error())
 	}
-	var (
-		buf     *bytes.Buffer = &bytes.Buffer{}
-		encoder               = gob.NewEncoder(buf)
-	)
-	req := chainedkv.ServerRequest{
-		ClientID: clientId,
-		Type:     chainedkv.GetRequestType,
-		Key:      key,
-	}
-	if err := encoder.Encode(req); err != nil {
-		return 0, err
-	}
-	_, err = conn.Write(buf.Bytes())
+	err = d.setGetRequest(conn, clientId, key)
 	if err != nil {
 		return 0, err
 	}
@@ -155,7 +143,7 @@ func (d *KVS) Get(tracer *tracing.Tracer, clientId string, key string) (uint32, 
 	if err != nil {
 		return 0, err
 	}
-	buf = &bytes.Buffer{}
+	buf := &bytes.Buffer{}
 	buf.Write(b)
 	decoder := gob.NewDecoder(buf)
 	var objID uint
@@ -224,6 +212,23 @@ func (d *KVS) fetchHeadServerAddr() string {
 		log.Fatal(err)
 	}
 	return string(b[:n])
+}
+
+func (d *KVS) setGetRequest(conn net.Conn, clientId, key string) error {
+	var (
+		buf     *bytes.Buffer = &bytes.Buffer{}
+		encoder               = gob.NewEncoder(buf)
+	)
+	req := chainedkv.ServerRequest{
+		ClientID: clientId,
+		Type:     chainedkv.GetRequestType,
+		Key:      key,
+	}
+	if err := encoder.Encode(req); err != nil {
+		return err
+	}
+	_, err := conn.Write(buf.Bytes())
+	return err
 }
 
 func (d *KVS) sendPutRequest(conn net.Conn, clientId, key, value string) error {
