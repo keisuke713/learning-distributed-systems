@@ -1,7 +1,8 @@
 package chainedkv
 
 import (
-	"errors"
+	"log"
+	"net"
 
 	"github.com/DistributedClocks/tracing"
 )
@@ -64,7 +65,14 @@ type CoordConfig struct {
 }
 
 type Coord struct {
-	// Coord state may go here
+	// clientが接続してくるip
+	clientAPIListenAddr string
+	// serverが接続してくるip
+	serverAPIListenAddr string
+	lostMsgsThresh      uint8
+	numServers          uint8
+	ctrace              *tracing.Tracer
+	clientListener      net.Listener
 }
 
 func NewCoord() *Coord {
@@ -72,5 +80,37 @@ func NewCoord() *Coord {
 }
 
 func (c *Coord) Start(clientAPIListenAddr string, serverAPIListenAddr string, lostMsgsThresh uint8, numServers uint8, ctrace *tracing.Tracer) error {
-	return errors.New("not implemented")
+	c.clientAPIListenAddr = clientAPIListenAddr
+	c.serverAPIListenAddr = serverAPIListenAddr
+	c.lostMsgsThresh = lostMsgsThresh
+	c.numServers = numServers
+	c.ctrace = ctrace
+
+	// kvslibがdialできるように
+	listener, err := net.Listen("tcp", clientAPIListenAddr)
+	if err != nil {
+		return err
+	}
+	log.Printf("coord start listen addr: %s for kvslib\n", clientAPIListenAddr)
+	c.clientListener = listener
+	go func() {
+		for {
+			conn, err := c.clientListener.Accept()
+			if err != nil {
+				log.Fatal(err)
+			}
+			go func(conn net.Conn) {
+				buf := make([]byte, 1024)
+				_, err := conn.Read(buf)
+				if err != nil {
+					log.Fatal(err)
+				}
+				log.Printf("receive request: %s\n", string(buf))
+				// Server1のClientListenAddr をベタがき
+				// TODO: headを取得それか保持していてそのclietListenAddrを返すようにする
+				conn.Write([]byte("127.0.0.1:4324"))
+			}(conn)
+		}
+	}()
+	return nil
 }

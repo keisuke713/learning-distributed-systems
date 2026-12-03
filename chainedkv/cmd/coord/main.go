@@ -15,6 +15,8 @@ func main() {
 		TracerIdentity: config.TracingIdentity,
 		Secret:         config.Secret,
 	})
+	done := make(chan int)
 	coord := chainedkv.NewCoord()
 	coord.Start(config.ClientAPIListenAddr, config.ServerAPIListenAddr, config.LostMsgsThresh, config.NumServers, ctracer)
+	<-done
 }

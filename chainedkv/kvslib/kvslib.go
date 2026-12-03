@@ -1,7 +1,13 @@
 package kvslib
 
 import (
+	"bytes"
+	"encoding/gob"
 	"errors"
+	"fmt"
+	"learning-distributed-systems/chainedkv/chainedkv"
+	"log"
+	"net"
 
 	"github.com/DistributedClocks/tracing"
 )
@@ -70,8 +76,12 @@ type ResultStruct struct {
 }
 
 type KVS struct {
-	notifyCh NotifyChannel
-	// Add more KVS instance state here.
+	notifyCh              NotifyChannel
+	tracer                *tracing.Tracer
+	clientId              string
+	localHeadServerIPPort string
+	localTailServerIPPort string
+	coordConn             net.Conn
 }
 
 func NewKVS() *KVS {
@@ -86,7 +96,26 @@ func NewKVS() *KVS {
 // factor at the client: the client will never have more than ChCapacity number of operations outstanding (pending concurrently) at any one time.
 // If there is an issue with connecting to the coord, this should return an appropriate err value, otherwise err should be set to nil.
 func (d *KVS) Start(localTracer *tracing.Tracer, clientId string, coordIPPort string, localCoordIPPort string, localHeadServerIPPort string, localTailServerIPPort string, chCapacity int) (NotifyChannel, error) {
-	return d.notifyCh, errors.New("not implemented")
+	d.notifyCh = make(NotifyChannel, chCapacity)
+	d.tracer = localTracer
+	d.clientId = clientId
+	d.localHeadServerIPPort = localHeadServerIPPort
+	d.localTailServerIPPort = localTailServerIPPort
+
+	coordAddr, err := net.ResolveTCPAddr("tcp", coordIPPort)
+	if err != nil {
+		return nil, err
+	}
+	localCoordAddr, err := net.ResolveTCPAddr("tcp", localCoordIPPort)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := net.DialTCP("tcp", localCoordAddr, coordAddr)
+	if err != nil {
+		return nil, err
+	}
+	d.coordConn = conn
+	return d.notifyCh, nil
 }
 
 // Get  non-blocking request from the client to make a get call for a given key.
@@ -105,8 +134,78 @@ func (d *KVS) Get(tracer *tracing.Tracer, clientId string, key string) (uint32, 
 // The value opId is used to identify this request and associate the returned value with this request.
 // The returned value must be delivered asynchronously via the notify-channel channel returned in the Start call.
 func (d *KVS) Put(tracer *tracing.Tracer, clientId string, key string, value string) (uint32, error) {
-	// Should return opId or error
-	return 0, errors.New("not implemented")
+	// headのipaddressを取得
+	_, err := d.coordConn.Write([]byte("from kvs"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	b := make([]byte, 1024)
+	n, err := d.coordConn.Read(b)
+	if err != nil {
+		log.Fatal(err)
+	}
+	serverAddr := string(b[:n])
+	log.Printf("server listen addr: %s\n", serverAddr)
+	// headに対してdialを行う
+	conn, err := net.Dial("tcp", serverAddr)
+	if err != nil {
+		return 0, fmt.Errorf("oh dear god: %s\n", err.Error())
+	}
+	var (
+		buf     *bytes.Buffer = &bytes.Buffer{}
+		encoder               = gob.NewEncoder(buf)
+	)
+	req := chainedkv.ServerRequest{
+		ClientID: d.clientId,
+		Type:     chainedkv.PutRequestType,
+		Key:      key,
+		Value:    value,
+	}
+	if err := encoder.Encode(req); err != nil {
+		return 0, err
+	}
+	_, err = conn.Write(buf.Bytes())
+	if err != nil {
+		return 0, err
+	}
+
+	b = make([]byte, 1024)
+	n, err = conn.Read(b)
+	if err != nil {
+		return 0, err
+	}
+	buf.Reset()
+	buf.Write(b)
+	decoder := gob.NewDecoder(buf)
+	var objID uint
+	if err := decoder.Decode(&objID); err != nil {
+		return 0, err
+	}
+	// 非同期でputの結果が返ってくるのでコネクションを閉じずに待つ
+	// 親のgorouineが終わる時点でおそらくconnectionも切れるので、引数として渡す
+	go func(conn net.Conn) {
+		defer conn.Close()
+		b := make([]byte, 1024)
+		log.Println("wait goroutine response")
+		_, err := conn.Read(b)
+		if err != nil {
+			log.Println("oop")
+			log.Fatal(err)
+		}
+		var (
+			buf     *bytes.Buffer = &bytes.Buffer{}
+			decoder               = gob.NewDecoder(buf)
+			res     ResultStruct
+		)
+		buf.Write(b)
+		if err := decoder.Decode(&res); err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("in goroutine: msg: %+v\n", res)
+		d.notifyCh <- res
+
+	}(conn)
+	return uint32(objID), nil
 }
 
 // Stop Stops the KVS instance from communicating with the KVS and from delivering any results via the notify-channel.
