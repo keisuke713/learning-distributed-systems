@@ -197,6 +197,9 @@ func (d *KVS) Put(tracer *tracing.Tracer, clientId string, key string, value str
 // Stop Stops the KVS instance from communicating with the KVS and from delivering any results via the notify-channel.
 // This call always succeeds.
 func (d *KVS) Stop() {
+	// connectin close
+	d.coordConn.Close()
+	close(d.notifyCh)
 	return
 }
 
