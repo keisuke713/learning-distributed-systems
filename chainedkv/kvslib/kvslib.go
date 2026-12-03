@@ -3,7 +3,6 @@ package kvslib
 import (
 	"bytes"
 	"encoding/gob"
-	"errors"
 	"fmt"
 	"learning-distributed-systems/chainedkv/chainedkv"
 	"log"
@@ -115,6 +114,7 @@ func (d *KVS) Start(localTracer *tracing.Tracer, clientId string, coordIPPort st
 		return nil, err
 	}
 	d.coordConn = conn
+
 	return d.notifyCh, nil
 }
 
@@ -124,8 +124,48 @@ func (d *KVS) Start(localTracer *tracing.Tracer, clientId string, coordIPPort st
 // The returned value must be delivered asynchronously to the client via the notify-channel channel returned in the Start call.
 // The value opId is used to identify this request and associate the returned value with this request.
 func (d *KVS) Get(tracer *tracing.Tracer, clientId string, key string) (uint32, error) {
-	// Should return opId or error
-	return 0, errors.New("not implemented")
+	// headのipaddressを取得
+	serverAddr := d.fetchHeadServerAddr()
+	log.Printf("server listen addr: %s\n", serverAddr)
+
+	// headに対してdialを行う
+	conn, err := net.Dial("tcp", serverAddr)
+	if err != nil {
+		return 0, fmt.Errorf("oh dear god: %s\n", err.Error())
+	}
+	var (
+		buf     *bytes.Buffer = &bytes.Buffer{}
+		encoder               = gob.NewEncoder(buf)
+	)
+	req := chainedkv.ServerRequest{
+		ClientID: clientId,
+		Type:     chainedkv.GetRequestType,
+		Key:      key,
+	}
+	if err := encoder.Encode(req); err != nil {
+		return 0, err
+	}
+	_, err = conn.Write(buf.Bytes())
+	if err != nil {
+		return 0, err
+	}
+
+	b := make([]byte, 1024)
+	_, err = conn.Read(b)
+	if err != nil {
+		return 0, err
+	}
+	buf = &bytes.Buffer{}
+	buf.Write(b)
+	decoder := gob.NewDecoder(buf)
+	var objID uint
+	if err := decoder.Decode(&objID); err != nil {
+		return 0, err
+	}
+	// 非同期でgetの結果が返ってくるのでコネクションを閉じずに待つ
+	// 親のgorouineが終わる時点でおそらくconnectionも切れるので、引数として渡す
+	go d.receiveGetResultAndNotify(conn)
+	return uint32(objID), nil
 }
 
 // Put non-blocking request from the client to update the value associated with a key.
@@ -137,6 +177,7 @@ func (d *KVS) Put(tracer *tracing.Tracer, clientId string, key string, value str
 	// headのipaddressを取得
 	serverAddr := d.fetchHeadServerAddr()
 	log.Printf("server listen addr: %s\n", serverAddr)
+
 	// headに対してdialを行う
 	conn, err := net.Dial("tcp", serverAddr)
 	if err != nil {
@@ -222,7 +263,32 @@ func (d *KVS) receivePutResultAndNotify(conn net.Conn) {
 	if err := decoder.Decode(&res); err != nil {
 		log.Fatal(err)
 	}
-	log.Printf("in goroutine: msg: %+v\n", res)
+	log.Printf("in goroutine: put msg: %+v\n", res)
+	d.notifyCh <- res
+	// TODO
+	// 今回のput以外の結果が返ってきた時discardする
+	// for文にしておく
+}
+
+func (d *KVS) receiveGetResultAndNotify(conn net.Conn) {
+	defer conn.Close()
+	b := make([]byte, 1024)
+	log.Println("wait goroutine response")
+	_, err := conn.Read(b)
+	if err != nil {
+		log.Println("oop")
+		log.Fatal(err)
+	}
+	var (
+		buf     *bytes.Buffer = &bytes.Buffer{}
+		decoder               = gob.NewDecoder(buf)
+		res     ResultStruct
+	)
+	buf.Write(b)
+	if err := decoder.Decode(&res); err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("in goroutine: get msg: %+v\n", res)
 	d.notifyCh <- res
 	// TODO
 	// 今回のput以外の結果が返ってきた時discardする

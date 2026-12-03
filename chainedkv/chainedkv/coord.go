@@ -99,16 +99,21 @@ func (c *Coord) Start(clientAPIListenAddr string, serverAPIListenAddr string, lo
 			if err != nil {
 				log.Fatal(err)
 			}
+			log.Printf("accept connection: from %v\n", conn.RemoteAddr().String())
 			go func(conn net.Conn) {
-				buf := make([]byte, 1024)
-				_, err := conn.Read(buf)
-				if err != nil {
-					log.Fatal(err)
+				// 同じ接続元からのリクエストについては同じconnectionで対応するためforループで動かす
+				// clientからのリクエストではnet.DialTCP関数を使って接続元を固定しているため同じconnを使い続ける必要がある
+				for {
+					buf := make([]byte, 1024)
+					_, err := conn.Read(buf)
+					if err != nil {
+						log.Fatal(err)
+					}
+					log.Printf("receive request: %s\n", string(buf))
+					// Server1のClientListenAddr をベタがき
+					// TODO: headを取得それか保持していてそのclietListenAddrを返すようにする
+					conn.Write([]byte("127.0.0.1:4324"))
 				}
-				log.Printf("receive request: %s\n", string(buf))
-				// Server1のClientListenAddr をベタがき
-				// TODO: headを取得それか保持していてそのclietListenAddrを返すようにする
-				conn.Write([]byte("127.0.0.1:4324"))
 			}(conn)
 		}
 	}()

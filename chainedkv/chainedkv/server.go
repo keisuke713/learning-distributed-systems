@@ -191,6 +191,7 @@ func (s *Server) Start(serverId uint8, coordAddr string, serverAddr string, serv
 			if err != nil {
 				log.Fatal(err)
 			}
+			log.Printf("connection accepted: %s\n", conn.RemoteAddr().String())
 			// requestごとにスレッドを作り対応する
 			go s.handleClientConnection(conn)
 		}
@@ -230,9 +231,13 @@ func (s *Server) handleClientConnection(conn net.Conn) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	// key-valueをメモリに保存してクライアントに完了通知を行う
-	// 親のgorouineが終わる時点でおそらくconnectionも切れるので、引数として渡す
-	go s.putKeyValueAndNotify(req.ClientID, req.Key, req.Value, conn)
+	if req.Type == PutRequestType {
+		// key-valueをメモリに保存してクライアントに完了通知を行う
+		// 親のgorouineが終わる時点でおそらくconnectionも切れるので、引数として渡す
+		go s.putKeyValueAndNotify(req.ClientID, req.Key, req.Value, conn)
+	} else {
+		go s.getKeyAndNotify(req.ClientID, req.Key, conn)
+	}
 }
 
 func (s *Server) putKeyValueAndNotify(clientId string, key, value string, conn net.Conn) {
@@ -247,6 +252,25 @@ func (s *Server) putKeyValueAndNotify(clientId string, key, value string, conn n
 		// tmp
 		GId:    65536,
 		Result: value,
+	}
+	if err := encoder.Encode(res); err != nil {
+		log.Fatal(err)
+	}
+	_, err := conn.Write(buf.Bytes())
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+func (s *Server) getKeyAndNotify(clientId string, key string, conn net.Conn) {
+	defer conn.Close()
+	// TODO: ロックの検討
+	buf := &bytes.Buffer{}
+	encoder := gob.NewEncoder(buf)
+	res := ResultStruct{
+		OpId:   s.opID[clientId],
+		GId:    128,
+		Result: s.keyValue[clientId][key],
 	}
 	if err := encoder.Encode(res); err != nil {
 		log.Fatal(err)
