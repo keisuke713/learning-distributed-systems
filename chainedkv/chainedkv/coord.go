@@ -3,6 +3,7 @@ package chainedkv
 import (
 	"log"
 	"net"
+	"net/rpc"
 
 	"github.com/DistributedClocks/tracing"
 )
@@ -72,7 +73,7 @@ type Coord struct {
 	lostMsgsThresh      uint8
 	numServers          uint8
 	ctrace              *tracing.Tracer
-	clientListener      net.Listener
+	// clientListener      net.Listener
 }
 
 func NewCoord() *Coord {
@@ -87,35 +88,19 @@ func (c *Coord) Start(clientAPIListenAddr string, serverAPIListenAddr string, lo
 	c.ctrace = ctrace
 
 	// kvslibがdialできるように
-	listener, err := net.Listen("tcp", clientAPIListenAddr)
+	coord := new(Coord)
+	rpc.Register(coord)
+	l, err := net.Listen("tcp", clientAPIListenAddr)
 	if err != nil {
 		return err
 	}
-	log.Printf("coord start listen addr: %s for kvslib\n", clientAPIListenAddr)
-	c.clientListener = listener
-	go func() {
-		for {
-			conn, err := c.clientListener.Accept()
-			if err != nil {
-				log.Fatal(err)
-			}
-			log.Printf("accept connection: from %v\n", conn.RemoteAddr().String())
-			go func(conn net.Conn) {
-				// 同じ接続元からのリクエストについては同じconnectionで対応するためforループで動かす
-				// clientからのリクエストではnet.DialTCP関数を使って接続元を固定しているため同じconnを使い続ける必要がある
-				for {
-					buf := make([]byte, 1024)
-					_, err := conn.Read(buf)
-					if err != nil {
-						log.Fatal(err)
-					}
-					log.Printf("receive request: %s\n", string(buf))
-					// Server1のClientListenAddr をベタがき
-					// TODO: headを取得それか保持していてそのclietListenAddrを返すようにする
-					conn.Write([]byte("127.0.0.1:4324"))
-				}
-			}(conn)
-		}
-	}()
+	go rpc.Accept(l)
+	return nil
+}
+
+func (c *Coord) ResolveHeadAddr(hoge int, addr *string) error {
+	log.Println("accept connection")
+	headAddr := "127.0.0.1:4324"
+	*addr = *&headAddr
 	return nil
 }

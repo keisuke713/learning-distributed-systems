@@ -7,6 +7,7 @@ import (
 	"learning-distributed-systems/chainedkv/chainedkv"
 	"log"
 	"net"
+	"net/rpc"
 
 	"github.com/DistributedClocks/tracing"
 )
@@ -75,12 +76,10 @@ type ResultStruct struct {
 }
 
 type KVS struct {
-	notifyCh              NotifyChannel
-	tracer                *tracing.Tracer
-	clientId              string
-	localHeadServerIPPort string
-	localTailServerIPPort string
-	coordConn             net.Conn
+	notifyCh    NotifyChannel
+	tracer      *tracing.Tracer
+	clientId    string
+	coordClient rpc.Client
 }
 
 func NewKVS() *KVS {
@@ -98,22 +97,11 @@ func (d *KVS) Start(localTracer *tracing.Tracer, clientId string, coordIPPort st
 	d.notifyCh = make(NotifyChannel, chCapacity)
 	d.tracer = localTracer
 	d.clientId = clientId
-	d.localHeadServerIPPort = localHeadServerIPPort
-	d.localTailServerIPPort = localTailServerIPPort
-
-	coordAddr, err := net.ResolveTCPAddr("tcp", coordIPPort)
+	client, err := rpc.Dial("tcp", coordIPPort)
 	if err != nil {
-		return nil, err
+		log.Fatal("failed to dial: ", err)
 	}
-	localCoordAddr, err := net.ResolveTCPAddr("tcp", localCoordIPPort)
-	if err != nil {
-		return nil, err
-	}
-	conn, err := net.DialTCP("tcp", localCoordAddr, coordAddr)
-	if err != nil {
-		return nil, err
-	}
-	d.coordConn = conn
+	d.coordClient = *client
 
 	return d.notifyCh, nil
 }
@@ -198,23 +186,20 @@ func (d *KVS) Put(tracer *tracing.Tracer, clientId string, key string, value str
 // This call always succeeds.
 func (d *KVS) Stop() {
 	// connectin close
-	d.coordConn.Close()
+	// d.coordConn.Close()
+	d.coordClient.Close()
 	close(d.notifyCh)
 	return
 }
 
 // putの際はheadに対してリクエストを送信するのでcoordに対して問い合わせを行う
 func (d *KVS) fetchHeadServerAddr() string {
-	_, err := d.coordConn.Write([]byte("from kvs"))
+	var headAddr string
+	err := d.coordClient.Call("Coord.ResolveHeadAddr", 1, &headAddr)
 	if err != nil {
-		log.Fatal(err)
+		log.Fatal("failed to call:", err)
 	}
-	b := make([]byte, 1024)
-	n, err := d.coordConn.Read(b)
-	if err != nil {
-		log.Fatal(err)
-	}
-	return string(b[:n])
+	return headAddr
 }
 
 func (d *KVS) setGetRequest(conn net.Conn, clientId, key string) error {
