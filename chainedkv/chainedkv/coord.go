@@ -88,8 +88,7 @@ func (c *Coord) Start(clientAPIListenAddr string, serverAPIListenAddr string, lo
 	c.ctrace = ctrace
 
 	// kvslibがdialできるように
-	coord := new(Coord)
-	rpc.Register(coord)
+	rpc.Register(c)
 	l, err := net.Listen("tcp", clientAPIListenAddr)
 	if err != nil {
 		return err
@@ -98,9 +97,11 @@ func (c *Coord) Start(clientAPIListenAddr string, serverAPIListenAddr string, lo
 	return nil
 }
 
+// rpc implementation
 func (c *Coord) ResolveHeadAddr(hoge int, addr *string) error {
 	log.Println("accept connection")
+	// TODO: 動的に取得できるようにする
 	headAddr := "127.0.0.1:4324"
-	*addr = *&headAddr
+	*addr = headAddr
 	return nil
 }
