@@ -256,8 +256,7 @@ func (s *Server) Get(req ServerRequest, opId *uint32) error {
 	s.opID[req.ClientID] += 1
 	*opId = s.opID[req.ClientID]
 
-	// TODO: reqを引数として渡すようにする
-	go func() {
+	go func(req ServerRequest) {
 		res := ResultStruct{
 			OpId: s.opID[req.ClientID],
 			// tmp
@@ -277,7 +276,7 @@ func (s *Server) Get(req ServerRequest, opId *uint32) error {
 			log.Fatal("failed to call kvslib: ", err)
 		}
 		log.Printf("receive response: %d from kvslib\n", hoge)
-	}()
+	}(req)
 
 	return nil
 }
