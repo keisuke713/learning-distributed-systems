@@ -5,6 +5,7 @@ import (
 	"learning-distributed-systems/chainedkv/kvslib"
 	"learning-distributed-systems/chainedkv/util"
 	"log"
+	"strconv"
 
 	"github.com/DistributedClocks/tracing"
 )
@@ -20,21 +21,30 @@ func main() {
 		Secret:         config.Secret,
 	})
 
-	client := kvslib.NewKVS()
-	notifCh, err := client.Start(tracer, config.ClientID, config.CoordIPPort, config.LocalCoordIPPort, config.LocalHeadServerIPPort, config.LocalTailServerIPPort, config.ChCapacity)
-	util.CheckErr(err, "Error starting kvslib: %v\n", err)
-
-	// Put a key-value pair
-	op, err := client.Put(tracer, "clientID1", "key2", "value2")
-	util.CheckErr(err, "Error putting value %v, opId: %v\b", err, op)
-
-	// Get a key's value
-	op, err = client.Get(tracer, "clientID1", "key2")
-	util.CheckErr(err, "Error getting value %v, opId: %v\b", err, op)
-
+	serverIPPort := []string{"127.0.0.1:1236", "127.0.0.1:12366"}
 	for i := 0; i < 2; i++ {
-		result := <-notifCh
-		log.Println(result)
+		go func(config chainedkv.ClientConfig, i int) {
+			clientID := "client0" + strconv.Itoa(i)
+			key := "key2" + strconv.Itoa(i)
+			val := "value2" + strconv.Itoa(i)
+			client := kvslib.NewKVS()
+			notifCh, err := client.Start(tracer, clientID, config.CoordIPPort, config.LocalCoordIPPort, serverIPPort[i], config.LocalTailServerIPPort, config.ChCapacity)
+			util.CheckErr(err, "Error starting kvslib: %v\n", err)
+
+			// Put a key-value pair
+			op, err := client.Put(tracer, clientID, key, val)
+			util.CheckErr(err, "Error putting value %v, opId: %v\b", err, op)
+
+			// Get a key's value
+			op, err = client.Get(tracer, clientID, "key2"+strconv.Itoa(i))
+			util.CheckErr(err, "Error getting value %v, opId: %v\b", err, op)
+
+			for j := 0; j < 2; j++ {
+				result := <-notifCh
+				log.Printf("get result: %+v in %d\n", result, i)
+			}
+			client.Stop()
+		}(config, i)
 	}
-	client.Stop()
+	<-make(chan int)
 }

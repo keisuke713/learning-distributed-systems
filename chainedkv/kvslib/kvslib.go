@@ -113,13 +113,18 @@ func (d *KVS) Start(localTracer *tracing.Tracer, clientId string, coordIPPort st
 	}
 	d.coordClient = client
 
-	// headからの結果を受信する
-	rpc.Register(d)
+	// サーバーからの結果を受信する
+	// DefaultServerを用いると複数のKVSでそれぞれのサーバーを運用することができない(=一つのKVSステートのみ参照する)ため、
+	// KVSインスタンスごとにサーバーを立ち上げる
+	s := rpc.NewServer()
+	s.Register(d)
 	l, err := net.Listen("tcp", localHeadServerIPPort)
 	if err != nil {
 		log.Fatal("failed to listen: ", err)
 	}
-	go rpc.Accept(l)
+	// TODO: Stopした時Accept処理を終了させるようにする
+	go s.Accept(l)
+	log.Printf("server listener: %s\n", localHeadServerIPPort)
 	d.serverListener = l
 
 	return d.notifyCh, nil
@@ -185,11 +190,11 @@ func (d *KVS) Put(tracer *tracing.Tracer, clientId string, key string, value str
 // This call always succeeds.
 func (d *KVS) Stop() {
 	// connectin close
-	// d.coordConn.Close()
 	d.coordClient.Close()
 	d.headServerClient.Close()
 	d.tailServerClient.Close()
-	d.serverListener.Close()
+	// rpcServerが動いている段階でクローズするとエラーが出るので一旦コメントアウト
+	// d.serverListener.Close()
 	close(d.notifyCh)
 	return
 }
@@ -197,6 +202,7 @@ func (d *KVS) Stop() {
 // rpc implementation
 // Put/Getの結果を受信しchannelに送信する
 func (d *KVS) ReceiveResult(res chainedkv.ResultStruct, hoge *int) error {
+	log.Printf("clientID: %s receive res: %+v\n", d.clientId, res)
 	d.notifyCh <- ResultStruct(res)
 	// TODO
 	// 今回のget以外の結果が返ってきた時discardする

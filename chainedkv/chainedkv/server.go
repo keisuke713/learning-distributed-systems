@@ -156,8 +156,8 @@ type Server struct {
 	// local ip addr to receive connection from kvslib
 	clientListenAddr string
 	tracer           *tracing.Tracer
-	// kvslibにdialする
-	clientClient *rpc.Client
+	// クライアント(kvs)ごとdialするためのクライアント
+	clientClient map[string]*rpc.Client
 	// clientごとにkervalueを持つ
 	keyValue map[string]map[string]string
 	opID     map[string]uint32
@@ -168,8 +168,9 @@ type Server struct {
 
 func NewServer() *Server {
 	return &Server{
-		keyValue: make(map[string]map[string]string),
-		opID:     make(map[string]uint32),
+		keyValue:     make(map[string]map[string]string),
+		opID:         make(map[string]uint32),
+		clientClient: make(map[string]*rpc.Client),
 	}
 }
 
@@ -211,7 +212,7 @@ func (s *Server) Start(serverId uint8, coordAddr string, serverAddr string, serv
 }
 
 func (s *Server) Put(req ServerRequest, opId *uint32) error {
-	log.Println("receive put request")
+	log.Printf("receive put request: %+v\n", req)
 	// まだ一度も値をputしていない場合mapを初期化する
 	if _, ok := s.keyValue[req.ClientID]; !ok {
 		s.keyValue[req.ClientID] = make(map[string]string)
@@ -229,7 +230,7 @@ func (s *Server) Put(req ServerRequest, opId *uint32) error {
 			Result: req.Value,
 		}
 		// RPCはrequest/responseが1:1のため追加でレスポンスを送ることができない
-		client, err := s.getOrDialClient(req.CallBackAddress)
+		client, err := s.getOrDialClient(req.ClientID, req.CallBackAddress)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -246,7 +247,7 @@ func (s *Server) Put(req ServerRequest, opId *uint32) error {
 }
 
 func (s *Server) Get(req ServerRequest, opId *uint32) error {
-	log.Println("receive get request")
+	log.Printf("receive get request: %+v\n", req)
 	// まだ一度も値をputしていない場合mapを初期化する
 	if _, ok := s.keyValue[req.ClientID]; !ok {
 		s.keyValue[req.ClientID] = make(map[string]string)
@@ -255,6 +256,7 @@ func (s *Server) Get(req ServerRequest, opId *uint32) error {
 	s.opID[req.ClientID] += 1
 	*opId = s.opID[req.ClientID]
 
+	// TODO: reqを引数として渡すようにする
 	go func() {
 		res := ResultStruct{
 			OpId: s.opID[req.ClientID],
@@ -264,7 +266,7 @@ func (s *Server) Get(req ServerRequest, opId *uint32) error {
 		}
 		// 結果をサーバーからクライアントに送るためサーバーからDialする
 		// RPCはrequest/responseが1:1のため追加でレスポンスを送ることができない
-		client, err := s.getOrDialClient(req.CallBackAddress)
+		client, err := s.getOrDialClient(req.ClientID, req.CallBackAddress)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -280,15 +282,15 @@ func (s *Server) Get(req ServerRequest, opId *uint32) error {
 	return nil
 }
 
-func (s *Server) getOrDialClient(clientListenAddr string) (*rpc.Client, error) {
-	// TODO: 複数クライアント扱えるようにする
-	if s.clientClient != nil {
-		return s.clientClient, nil
+func (s *Server) getOrDialClient(clientID string, clientListenAddr string) (*rpc.Client, error) {
+	if client, ok := s.clientClient[clientID]; ok {
+		return client, nil
 	}
 	client, err := rpc.Dial("tcp", clientListenAddr)
 	if err != nil {
 		return nil, err
 	}
-	s.clientClient = client
-	return s.clientClient, nil
+	s.clientClient[clientID] = client
+
+	return client, nil
 }
