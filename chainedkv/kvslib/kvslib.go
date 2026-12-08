@@ -80,9 +80,12 @@ type KVS struct {
 	coordClient *rpc.Client
 	// serverからのリクエストを待つ
 	localHeadServerIPPort string
-	// dialしているサーバー側のアドレス
+	// dialしているHead側のアドレス
 	remoteHeadServerAddr string
-	serverCleint         *rpc.Client
+	headServerClient     *rpc.Client
+	// dialしているTail側のアドレス
+	remoteTailServerAddr string
+	tailServerClient     *rpc.Client
 
 	serverListener net.Listener
 }
@@ -129,11 +132,11 @@ func (d *KVS) Start(localTracer *tracing.Tracer, clientId string, coordIPPort st
 // The value opId is used to identify this request and associate the returned value with this request.
 
 func (d *KVS) Get(tracer *tracing.Tracer, clientId string, key string) (uint32, error) {
-	// headのipaddressを取得
-	serverAddr := d.fetchHeadServerAddr()
+	// tailのipaddressを取得
+	serverAddr := d.fetchTailServerAddr()
 	log.Printf("server listen addr: %s\n", serverAddr)
 
-	client, err := d.getOrDialServer(serverAddr)
+	client, err := d.getOrDialTailServer(serverAddr)
 	if err != nil {
 		return 0, err
 	}
@@ -160,7 +163,7 @@ func (d *KVS) Put(tracer *tracing.Tracer, clientId string, key string, value str
 	serverAddr := d.fetchHeadServerAddr()
 	log.Printf("server listen addr: %s\n", serverAddr)
 
-	client, err := d.getOrDialServer(serverAddr)
+	client, err := d.getOrDialHeadServer(serverAddr)
 	if err != nil {
 		return 0, err
 	}
@@ -184,7 +187,8 @@ func (d *KVS) Stop() {
 	// connectin close
 	// d.coordConn.Close()
 	d.coordClient.Close()
-	d.serverCleint.Close()
+	d.headServerClient.Close()
+	d.tailServerClient.Close()
 	d.serverListener.Close()
 	close(d.notifyCh)
 	return
@@ -212,16 +216,41 @@ func (d *KVS) fetchHeadServerAddr() string {
 }
 
 // すでに接続済みかつcoordから渡された現在のheadのサーバーのアドレスと等しい場合のみコネクションを使い回す
-func (d *KVS) getOrDialServer(serverAddr string) (*rpc.Client, error) {
-	if d.serverCleint != nil && d.remoteHeadServerAddr == serverAddr {
-		return d.serverCleint, nil
+func (d *KVS) getOrDialHeadServer(headServerAddr string) (*rpc.Client, error) {
+	if d.headServerClient != nil && d.remoteHeadServerAddr == headServerAddr {
+		return d.headServerClient, nil
 	}
 
-	d.remoteHeadServerAddr = serverAddr
-	client, err := rpc.Dial("tcp", serverAddr)
+	d.remoteHeadServerAddr = headServerAddr
+	client, err := rpc.Dial("tcp", headServerAddr)
 	if err != nil {
 		return nil, err
 	}
-	d.serverCleint = client
-	return d.serverCleint, nil
+	d.headServerClient = client
+	return d.headServerClient, nil
+}
+
+// getの際はtailに対してリクエストを送信するのでcoordに対して問い合わせを行う
+func (d *KVS) fetchTailServerAddr() string {
+	var tailAddr string
+	err := d.coordClient.Call("Coord.ResolveTailAddr", 1, &tailAddr)
+	if err != nil {
+		log.Fatal("failed to call:", err)
+	}
+	return tailAddr
+}
+
+// すでに接続済みかつcoordから渡された現在のtailサーバーのアドレスと等しい場合のみコネクションを使い回す
+func (d *KVS) getOrDialTailServer(tailServerAddr string) (*rpc.Client, error) {
+	if d.tailServerClient != nil && d.remoteTailServerAddr == tailServerAddr {
+		return d.tailServerClient, nil
+	}
+
+	d.remoteTailServerAddr = tailServerAddr
+	client, err := rpc.Dial("tcp", tailServerAddr)
+	if err != nil {
+		return nil, err
+	}
+	d.tailServerClient = client
+	return d.tailServerClient, nil
 }

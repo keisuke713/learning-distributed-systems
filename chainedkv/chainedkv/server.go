@@ -145,8 +145,8 @@ const (
 
 type Server struct {
 	serverId uint8
-	// coord side ip:port
-	coordAddr string
+	// rpc client to dial coord
+	coordClient *rpc.Client
 	// local ip addr to use to connect to coord
 	serverAddr string
 	// local ip addr to connect to previous node(outgoing)
@@ -161,6 +161,9 @@ type Server struct {
 	// clientごとにkervalueを持つ
 	keyValue map[string]map[string]string
 	opID     map[string]uint32
+
+	prev *JoinedServer
+	next *JoinedServer
 }
 
 func NewServer() *Server {
@@ -172,18 +175,37 @@ func NewServer() *Server {
 
 func (s *Server) Start(serverId uint8, coordAddr string, serverAddr string, serverServerAddr string, serverListenAddr string, clientListenAddr string, strace *tracing.Tracer) error {
 	s.serverId = serverId
-	s.coordAddr = coordAddr
 	s.serverAddr = serverAddr
 	s.serverServerAddr = serverServerAddr
 	s.serverListenAddr = serverListenAddr
 	s.tracer = strace
 
+	// clientからのリクエストを待つ
 	rpc.Register(s)
 	l, err := net.Listen("tcp", clientListenAddr)
 	if err != nil {
 		return err
 	}
 	go rpc.Accept(l)
+
+	// coordに対してリクエストを送る
+	client, err := rpc.Dial("tcp", coordAddr)
+	if err != nil {
+		return err
+	}
+	s.coordClient = client
+	joiningServer := JoiningServer{
+		s.serverId,
+		clientListenAddr,
+		s.serverListenAddr,
+	}
+	var currentTail JoinedServer
+	err = s.coordClient.Call("Coord.JoinNewServer", joiningServer, &currentTail)
+	if err != nil {
+		return err
+	}
+	s.prev = &currentTail
+
 	log.Printf("server_%d start listen kvslib on %s\n", serverId, clientListenAddr)
 	return nil
 }
