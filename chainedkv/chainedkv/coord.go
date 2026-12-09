@@ -5,6 +5,7 @@ import (
 	"log"
 	"net"
 	"net/rpc"
+	"sync"
 
 	"github.com/DistributedClocks/tracing"
 )
@@ -66,6 +67,11 @@ type CoordConfig struct {
 	TracingIdentity     string
 }
 
+type LinkedServer struct {
+	prev string
+	next string
+}
+
 type Coord struct {
 	// clientが接続してくるip
 	clientAPIListenAddr string
@@ -74,12 +80,14 @@ type Coord struct {
 	lostMsgsThresh      uint8
 	numServers          uint8
 	ctrace              *tracing.Tracer
-	// clientListener      net.Listener
 
 	Head *JoinedServer
 	Tail *JoinedServer
 
-	// TODO: 全サーバーのprevとnextを管理する
+	mu sync.Mutex
+
+	// TODO: 全サーバーのprevとnextの接続先を管理する
+	linkedServer map[uint8]LinkedServer
 }
 
 type JoiningServer struct {
@@ -91,7 +99,9 @@ type JoiningServer struct {
 type JoinedServer JoiningServer
 
 func NewCoord() *Coord {
-	return &Coord{}
+	return &Coord{
+		linkedServer: make(map[uint8]LinkedServer),
+	}
 }
 
 func (c *Coord) Start(clientAPIListenAddr string, serverAPIListenAddr string, lostMsgsThresh uint8, numServers uint8, ctrace *tracing.Tracer) error {
@@ -102,22 +112,22 @@ func (c *Coord) Start(clientAPIListenAddr string, serverAPIListenAddr string, lo
 	c.ctrace = ctrace
 
 	// kvslibがdialできるように
-	clientListener := rpc.NewServer()
-	clientListener.Register(c)
+	clientServer := rpc.NewServer()
+	clientServer.Register(c)
 	clientL, err := net.Listen("tcp", clientAPIListenAddr)
 	if err != nil {
 		return err
 	}
-	go clientListener.Accept(clientL)
+	go clientServer.Accept(clientL)
 
 	// serverがdialできるように
-	serverListener := rpc.NewServer()
-	serverListener.Register(c)
+	serverServer := rpc.NewServer()
+	serverServer.Register(c)
 	serverL, err := net.Listen("tcp", serverAPIListenAddr)
 	if err != nil {
 		return err
 	}
-	go serverListener.Accept(serverL)
+	go serverServer.Accept(serverL)
 	log.Println("coord start")
 	return nil
 }
@@ -140,9 +150,13 @@ func (c *Coord) ResolveTailAddr(hoge int, addr *string) error {
 }
 
 func (c *Coord) JoinNewServer(joiningServer JoiningServer, tailServer *JoinedServer) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	// まだ1台もjoinしていない場合head,tail両方に設定する
 	if c.Head == nil {
 		log.Printf("head join: %+v\n", joiningServer)
+		c.linkedServer[joiningServer.ID] = LinkedServer{}
 		head := JoinedServer(joiningServer)
 		c.Head = &head
 		c.Tail = &head
@@ -155,5 +169,15 @@ func (c *Coord) JoinNewServer(joiningServer JoiningServer, tailServer *JoinedSer
 	// tailの更新
 	newTail := JoinedServer(joiningServer)
 	c.Tail = &newTail
+
+	// どのサーバーがどのサーバーと繋がっているかを管理
+	currentTailServer := c.linkedServer[currentTail.ID]
+	newTailServer := &LinkedServer{prev: currentTail.ServerListenAddr}
+	currentTailServer.next = joiningServer.ServerListenAddr
+	c.linkedServer[currentTail.ID] = currentTailServer
+	c.linkedServer[joiningServer.ID] = *newTailServer
+
+	log.Printf("new server join result: %+v\n", c.linkedServer)
+
 	return nil
 }

@@ -159,6 +159,8 @@ type Server struct {
 	tracer           *tracing.Tracer
 	// クライアント(kvs)ごとdialするためのクライアント
 	clientClient map[string]*rpc.Client
+	// prevサーバーにdialするためのクライアント
+	prevServerClient *rpc.Client
 	// clientごとにkervalueを持つ
 	keyValue map[string]map[string]string
 	opID     map[string]uint32
@@ -184,13 +186,23 @@ func (s *Server) Start(serverId uint8, coordAddr string, serverAddr string, serv
 	s.tracer = strace
 
 	// clientからのリクエストを待つ
-	clientListener := rpc.NewServer()
-	clientListener.Register(s)
+	// TODO: xxxServerに改名
+	clientServer := rpc.NewServer()
+	clientServer.Register(s)
 	l, err := net.Listen("tcp", clientListenAddr)
 	if err != nil {
 		return err
 	}
-	go clientListener.Accept(l)
+	go clientServer.Accept(l)
+
+	// 他のサーバーからのリクエストを待つ
+	serverServer := rpc.NewServer()
+	serverServer.Register(s)
+	serverL, err := net.Listen("tcp", serverListenAddr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	go serverServer.Accept(serverL)
 
 	// coordに対してリクエストを送る
 	client, err := rpc.Dial("tcp", coordAddr)
@@ -198,6 +210,7 @@ func (s *Server) Start(serverId uint8, coordAddr string, serverAddr string, serv
 		return err
 	}
 	s.coordClient = client
+	// 新しくサーバーがジョインすることを通知
 	joiningServer := JoiningServer{
 		s.serverId,
 		clientListenAddr,
@@ -209,6 +222,21 @@ func (s *Server) Start(serverId uint8, coordAddr string, serverAddr string, serv
 		return err
 	}
 	s.prev = &currentTail
+	log.Printf("current tail: %+v\n", currentTail)
+
+	// 自分自身がheadでない場合既存tailに対して自分が新しいtailであることを伝える
+	if currentTail.ID > 0 {
+		prevServerClient, err := rpc.Dial("tcp", s.prev.ServerListenAddr)
+		if err != nil {
+			log.Fatal(err)
+		}
+		s.prevServerClient = prevServerClient
+		var hoge int
+		err = s.prevServerClient.Call("Server.RegisterSuccessor", JoinedServer(joiningServer), &hoge)
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
 
 	log.Printf("server_%d start listen kvslib on %s\n", serverId, clientListenAddr)
 	return nil
@@ -296,4 +324,13 @@ func (s *Server) getOrDialClient(clientID string, clientListenAddr string) (*rpc
 	s.clientClient[clientID] = client
 
 	return client, nil
+}
+
+func (s *Server) RegisterSuccessor(newServer JoinedServer, hoge *int) error {
+	s.next = &newServer
+	log.Printf("server_%d add %+v as successor\n", s.serverId, newServer)
+	*hoge = 1
+
+	// TODO: dialする必要あるかも
+	return nil
 }
