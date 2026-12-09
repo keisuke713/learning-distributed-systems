@@ -41,7 +41,7 @@ func main() {
 
 			for j := 0; j < 2; j++ {
 				result := <-notifCh
-				log.Printf("get result: %+v in %d\n", result, i)
+				log.Printf("receive result: %+v in %d\n", result, i)
 			}
 			client.Stop()
 		}(config, i)

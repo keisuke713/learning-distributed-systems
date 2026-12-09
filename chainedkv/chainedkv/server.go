@@ -161,6 +161,7 @@ type Server struct {
 	// clientごとにkervalueを持つ
 	keyValue map[string]map[string]string
 	opID     map[string]uint32
+	gid      uint64
 
 	prev *JoinedServer
 	next *JoinedServer
@@ -220,13 +221,13 @@ func (s *Server) Put(req ServerRequest, opId *uint32) error {
 
 	s.opID[req.ClientID] += 1
 	*opId = s.opID[req.ClientID]
+	s.gid++
 
 	go func() {
 		s.keyValue[req.ClientID][req.Key] = req.Value
 		res := ResultStruct{
-			OpId: s.opID[req.ClientID],
-			// tmp
-			GId:    65536,
+			OpId:   s.opID[req.ClientID],
+			GId:    s.gid,
 			Result: req.Value,
 		}
 		// RPCはrequest/responseが1:1のため追加でレスポンスを送ることができない
@@ -255,12 +256,13 @@ func (s *Server) Get(req ServerRequest, opId *uint32) error {
 
 	s.opID[req.ClientID] += 1
 	*opId = s.opID[req.ClientID]
+	// TODO: headからのリクエストを全て受け取ってからインクリメンタルする
+	s.gid++
 
 	go func(req ServerRequest) {
 		res := ResultStruct{
-			OpId: s.opID[req.ClientID],
-			// tmp
-			GId:    65536,
+			OpId:   s.opID[req.ClientID],
+			GId:    s.gid,
 			Result: s.keyValue[req.ClientID][req.Key],
 		}
 		// 結果をサーバーからクライアントに送るためサーバーからDialする
