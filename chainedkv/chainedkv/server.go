@@ -4,6 +4,7 @@ import (
 	"log"
 	"net"
 	"net/rpc"
+	"sync/atomic"
 
 	"github.com/DistributedClocks/tracing"
 )
@@ -161,7 +162,7 @@ type Server struct {
 	// clientごとにkervalueを持つ
 	keyValue map[string]map[string]string
 	opID     map[string]uint32
-	gid      uint64
+	gid      atomic.Uint64
 
 	prev *JoinedServer
 	next *JoinedServer
@@ -183,12 +184,13 @@ func (s *Server) Start(serverId uint8, coordAddr string, serverAddr string, serv
 	s.tracer = strace
 
 	// clientからのリクエストを待つ
-	rpc.Register(s)
+	clientListener := rpc.NewServer()
+	clientListener.Register(s)
 	l, err := net.Listen("tcp", clientListenAddr)
 	if err != nil {
 		return err
 	}
-	go rpc.Accept(l)
+	go clientListener.Accept(l)
 
 	// coordに対してリクエストを送る
 	client, err := rpc.Dial("tcp", coordAddr)
@@ -221,13 +223,13 @@ func (s *Server) Put(req ServerRequest, opId *uint32) error {
 
 	s.opID[req.ClientID] += 1
 	*opId = s.opID[req.ClientID]
-	s.gid++
+	s.gid.Add(1)
 
 	go func() {
 		s.keyValue[req.ClientID][req.Key] = req.Value
 		res := ResultStruct{
 			OpId:   s.opID[req.ClientID],
-			GId:    s.gid,
+			GId:    s.gid.Load(),
 			Result: req.Value,
 		}
 		// RPCはrequest/responseが1:1のため追加でレスポンスを送ることができない
@@ -257,12 +259,12 @@ func (s *Server) Get(req ServerRequest, opId *uint32) error {
 	s.opID[req.ClientID] += 1
 	*opId = s.opID[req.ClientID]
 	// TODO: headからのリクエストを全て受け取ってからインクリメンタルする
-	s.gid++
+	s.gid.Add(1)
 
 	go func(req ServerRequest) {
 		res := ResultStruct{
 			OpId:   s.opID[req.ClientID],
-			GId:    s.gid,
+			GId:    s.gid.Load(),
 			Result: s.keyValue[req.ClientID][req.Key],
 		}
 		// 結果をサーバーからクライアントに送るためサーバーからDialする
