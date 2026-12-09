@@ -1,9 +1,11 @@
 package chainedkv
 
 import (
+	"fmt"
 	"log"
 	"net"
 	"net/rpc"
+	"sync"
 	"sync/atomic"
 
 	"github.com/DistributedClocks/tracing"
@@ -137,6 +139,15 @@ type (
 		GId    uint64
 		Result string
 	}
+
+	ServerServerRequest struct {
+		ServerId uint8
+		ClientID string
+		Key      string
+		Value    string
+		Opid     uint32
+		Gid      uint64
+	}
 )
 
 const (
@@ -161,6 +172,8 @@ type Server struct {
 	clientClient map[string]*rpc.Client
 	// prevサーバーにdialするためのクライアント
 	prevServerClient *rpc.Client
+	// nextサーバーにdialするためのクライアント
+	nextServerClient *rpc.Client
 	// clientごとにkervalueを持つ
 	keyValue map[string]map[string]string
 	opID     map[string]uint32
@@ -168,6 +181,8 @@ type Server struct {
 
 	prev *JoinedServer
 	next *JoinedServer
+
+	mu sync.Mutex
 }
 
 func NewServer() *Server {
@@ -243,6 +258,9 @@ func (s *Server) Start(serverId uint8, coordAddr string, serverAddr string, serv
 }
 
 func (s *Server) Put(req ServerRequest, opId *uint32) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	log.Printf("receive put request: %+v\n", req)
 	// まだ一度も値をputしていない場合mapを初期化する
 	if _, ok := s.keyValue[req.ClientID]; !ok {
@@ -252,12 +270,29 @@ func (s *Server) Put(req ServerRequest, opId *uint32) error {
 	s.opID[req.ClientID] += 1
 	*opId = s.opID[req.ClientID]
 	s.gid.Add(1)
+	gid := s.gid.Load()
 
-	go func() {
+	go func(req ServerRequest, gid uint64) {
 		s.keyValue[req.ClientID][req.Key] = req.Value
+		// successor にputの内容を伝える
+		serverReq := ServerServerRequest{
+			ServerId: s.serverId,
+			ClientID: req.ClientID,
+			Key:      req.Key,
+			Value:    req.Value,
+			Opid:     s.opID[req.ClientID],
+			Gid:      gid,
+		}
+		if s.nextServerClient != nil {
+			var fuga uint32
+			err := s.nextServerClient.Call("Server.ReceivePutRequest", serverReq, &fuga)
+			if err != nil {
+				log.Fatal(err)
+			}
+		}
 		res := ResultStruct{
 			OpId:   s.opID[req.ClientID],
-			GId:    s.gid.Load(),
+			GId:    gid,
 			Result: req.Value,
 		}
 		// RPCはrequest/responseが1:1のため追加でレスポンスを送ることができない
@@ -272,7 +307,7 @@ func (s *Server) Put(req ServerRequest, opId *uint32) error {
 			log.Fatal("failed to call kvslib: ", err)
 		}
 		log.Printf("receive response: %d from kvslib\n", hoge)
-	}()
+	}(req, gid)
 
 	return nil
 }
@@ -287,12 +322,14 @@ func (s *Server) Get(req ServerRequest, opId *uint32) error {
 	s.opID[req.ClientID] += 1
 	*opId = s.opID[req.ClientID]
 	// TODO: headからのリクエストを全て受け取ってからインクリメンタルする
+	// ここで勝手にインクリメントするとtail以外のサーバーと整合性が取れなくなる
 	s.gid.Add(1)
+	gid := s.gid.Load()
 
-	go func(req ServerRequest) {
+	go func(req ServerRequest, gid uint64) {
 		res := ResultStruct{
 			OpId:   s.opID[req.ClientID],
-			GId:    s.gid.Load(),
+			GId:    gid,
 			Result: s.keyValue[req.ClientID][req.Key],
 		}
 		// 結果をサーバーからクライアントに送るためサーバーからDialする
@@ -308,7 +345,38 @@ func (s *Server) Get(req ServerRequest, opId *uint32) error {
 			log.Fatal("failed to call kvslib: ", err)
 		}
 		log.Printf("receive response: %d from kvslib\n", hoge)
-	}(req)
+	}(req, gid)
+
+	return nil
+}
+
+// prev serverからputリクエストを受け取る
+func (s *Server) ReceivePutRequest(req ServerServerRequest, res *uint32) error {
+	log.Printf("server_%d receive put request: %+v from prev\n", s.serverId, req)
+	if s.prev.ID != req.ServerId {
+		log.Printf("server_%d is not prev server for server_%d\n", req.ServerId, s.serverId)
+		return fmt.Errorf("expect server_%d, but got server_%d\n", s.prev.ID, req.ServerId)
+	}
+	// まだ一度も値をputしていない場合mapを初期化する
+	if _, ok := s.keyValue[req.ClientID]; !ok {
+		s.keyValue[req.ClientID] = make(map[string]string)
+	}
+
+	s.opID[req.ClientID] = req.Opid
+	s.gid.Swap(req.Gid)
+
+	s.keyValue[req.ClientID][req.Key] = req.Value
+	if s.nextServerClient == nil {
+		return nil
+	}
+	// tail以外のサーバーの場合次のサーバーにリクエストを送る
+	var hoge uint32
+	req.ServerId = s.serverId
+	err := s.nextServerClient.Call("Server.ReceivePutRequest", req, &hoge)
+	if err != nil {
+		return nil
+	}
+	*res = hoge
 
 	return nil
 }
@@ -331,6 +399,10 @@ func (s *Server) RegisterSuccessor(newServer JoinedServer, hoge *int) error {
 	log.Printf("server_%d add %+v as successor\n", s.serverId, newServer)
 	*hoge = 1
 
-	// TODO: dialする必要あるかも
+	client, err := rpc.Dial("tcp", s.next.ServerListenAddr)
+	if err != nil {
+		return err
+	}
+	s.nextServerClient = client
 	return nil
 }
