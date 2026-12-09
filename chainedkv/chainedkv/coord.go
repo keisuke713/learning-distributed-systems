@@ -102,19 +102,22 @@ func (c *Coord) Start(clientAPIListenAddr string, serverAPIListenAddr string, lo
 	c.ctrace = ctrace
 
 	// kvslibがdialできるように
-	rpc.Register(c)
+	clientListener := rpc.NewServer()
+	clientListener.Register(c)
 	clientL, err := net.Listen("tcp", clientAPIListenAddr)
 	if err != nil {
 		return err
 	}
-	go rpc.Accept(clientL)
+	go clientListener.Accept(clientL)
 
 	// serverがdialできるように
+	serverListener := rpc.NewServer()
+	serverListener.Register(c)
 	serverL, err := net.Listen("tcp", serverAPIListenAddr)
 	if err != nil {
 		return err
 	}
-	go rpc.Accept(serverL)
+	go serverListener.Accept(serverL)
 	log.Println("coord start")
 	return nil
 }
