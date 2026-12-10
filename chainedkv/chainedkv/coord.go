@@ -181,3 +181,19 @@ func (c *Coord) JoinNewServer(joiningServer JoiningServer, tailServer *JoinedSer
 
 	return nil
 }
+
+func (c *Coord) ResolveGid(hoge int, gid *uint64) error {
+	// TODO: connectionをメンバ変数として持つ
+	// その場合は現在のtailのアドレスと正しいかを比較する
+	client, err := rpc.Dial("tcp", c.Tail.ClientListenAddr)
+	if err != nil {
+		return err
+	}
+	var ggid uint64
+	err = client.Call("Server.ResolveGid", hoge, &ggid)
+	if err != nil {
+		return err
+	}
+	*gid = ggid
+	return nil
+}

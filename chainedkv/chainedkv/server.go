@@ -269,8 +269,17 @@ func (s *Server) Put(req ServerRequest, opId *uint32) error {
 
 	s.opID[req.ClientID] += 1
 	*opId = s.opID[req.ClientID]
-	s.gid.Add(1)
-	gid := s.gid.Load()
+	// tail側のgidと同期を行う
+	var (
+		hoge int
+		gid  uint64
+	)
+	err := s.coordClient.Call("Coord.ResolveGid", hoge, &gid)
+	if err != nil {
+		return err
+	}
+	gid++
+	s.gid.Store(gid)
 
 	go func(req ServerRequest, gid uint64) {
 		s.keyValue[req.ClientID][req.Key] = req.Value
@@ -404,5 +413,11 @@ func (s *Server) RegisterSuccessor(newServer JoinedServer, hoge *int) error {
 		return err
 	}
 	s.nextServerClient = client
+	return nil
+}
+
+func (s *Server) ResolveGid(hoge int, gid *uint64) error {
+	log.Println("receive resolve gid request")
+	*gid = s.gid.Load()
 	return nil
 }

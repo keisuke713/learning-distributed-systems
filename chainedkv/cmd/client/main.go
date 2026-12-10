@@ -6,6 +6,7 @@ import (
 	"learning-distributed-systems/chainedkv/util"
 	"log"
 	"strconv"
+	"time"
 
 	"github.com/DistributedClocks/tracing"
 )
@@ -23,6 +24,9 @@ func main() {
 
 	serverIPPort := []string{"127.0.0.1:1236", "127.0.0.1:12366"}
 	for i := 0; i < 2; i++ {
+		if i > 0 {
+			time.Sleep(1 * time.Second)
+		}
 		go func(config chainedkv.ClientConfig, i int) {
 			clientID := "client0" + strconv.Itoa(i)
 			key := "key2" + strconv.Itoa(i)
