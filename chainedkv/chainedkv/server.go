@@ -2,6 +2,8 @@ package chainedkv
 
 import (
 	"fmt"
+	"learning-distributed-systems/chainedkv/util"
+	fcheck "learning-distributed-systems/fchecker"
 	"log"
 	"net"
 	"net/rpc"
@@ -183,6 +185,9 @@ type Server struct {
 	next *JoinedServer
 
 	mu sync.Mutex
+
+	// fcheck用、coordからハートビートを受け取る
+	ackLocalAddr string
 }
 
 func NewServer() *Server {
@@ -192,6 +197,8 @@ func NewServer() *Server {
 		clientClient: make(map[string]*rpc.Client),
 	}
 }
+
+var hBeatRemteAddr = "127.0.0.1:65535"
 
 func (s *Server) Start(serverId uint8, coordAddr string, serverAddr string, serverServerAddr string, serverListenAddr string, clientListenAddr string, strace *tracing.Tracer) error {
 	s.serverId = serverId
@@ -226,10 +233,16 @@ func (s *Server) Start(serverId uint8, coordAddr string, serverAddr string, serv
 	}
 	s.coordClient = client
 	// 新しくサーバーがジョインすることを通知
+	s.ackLocalAddr = util.AssigLocalAddr()
+	// テスト用にアドレスを固定
+	if serverId == 3 {
+		s.ackLocalAddr = hBeatRemteAddr
+	}
 	joiningServer := JoiningServer{
 		s.serverId,
 		clientListenAddr,
 		s.serverListenAddr,
+		s.ackLocalAddr,
 	}
 	var currentTail JoinedServer
 	err = s.coordClient.Call("Coord.JoinNewServer", joiningServer, &currentTail)
@@ -252,6 +265,11 @@ func (s *Server) Start(serverId uint8, coordAddr string, serverAddr string, serv
 			log.Fatal(err)
 		}
 	}
+
+	// fcheckスタート
+	fcheck.Start(fcheck.StartStruct{
+		AckLocalIPAckLocalPort: s.ackLocalAddr,
+	})
 
 	log.Printf("server_%d start listen kvslib on %s\n", serverId, clientListenAddr)
 	return nil

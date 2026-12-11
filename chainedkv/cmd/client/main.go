@@ -40,7 +40,7 @@ func main() {
 			util.CheckErr(err, "Error putting value %v, opId: %v\b", err, op)
 
 			// Get a key's value
-			op, err = client.Get(tracer, clientID, "key2"+strconv.Itoa(i))
+			op, err = client.Get(tracer, clientID, key)
 			util.CheckErr(err, "Error getting value %v, opId: %v\b", err, op)
 
 			for j := 0; j < 2; j++ {

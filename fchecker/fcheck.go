@@ -104,7 +104,10 @@ func Start(arg StartStruct) (notifyCh <-chan FailureDetected, err error) {
 					log.Fatalf("Failed to encode ack message: %v", err)
 				}
 
-				if n := rand.Intn(5); n < 5 {
+				// レスポンスが速すぎるとログが追えなくなるので2sec待つ
+				time.Sleep(2 * time.Second)
+				// テスト用に特定のアドレスからの返答を遅延させる
+				if n := rand.Intn(5); serverAddr.String() == "127.0.0.1:65535" && n < 5 {
 					log.Print("Simulating intentional delay for testing purposes...")
 					time.Sleep(20 * time.Second)
 				}

@@ -2,10 +2,13 @@ package chainedkv
 
 import (
 	"fmt"
+	"learning-distributed-systems/chainedkv/util"
+	fcheck "learning-distributed-systems/fchecker"
 	"log"
 	"net"
 	"net/rpc"
 	"sync"
+	"time"
 
 	"github.com/DistributedClocks/tracing"
 )
@@ -88,12 +91,16 @@ type Coord struct {
 
 	// TODO: 全サーバーのprevとnextの接続先を管理する
 	linkedServer map[uint8]LinkedServer
+
+	// Addrとサーバーidを紐付ける
+	serverHBeatAddr map[string]uint8
 }
 
 type JoiningServer struct {
-	ID               uint8
-	ClientListenAddr string // clientからリクエストを受け取る時に使う
-	ServerListenAddr string // server間で通信を行う際に使う
+	ID                           uint8
+	ClientListenAddr             string // clientからリクエストを受け取る時に使う
+	ServerListenAddr             string // server間で通信を行う際に使う
+	HBeatRemoteIPHBeatRemotePort string // heartbeatの受け口
 }
 
 type JoinedServer JoiningServer
@@ -128,6 +135,8 @@ func (c *Coord) Start(clientAPIListenAddr string, serverAPIListenAddr string, lo
 		return err
 	}
 	go serverServer.Accept(serverL)
+
+	c.serverHBeatAddr = make(map[string]uint8)
 	log.Println("coord start")
 	return nil
 }
@@ -153,6 +162,8 @@ func (c *Coord) JoinNewServer(joiningServer JoiningServer, tailServer *JoinedSer
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	defer c.fcheckStart(joiningServer.HBeatRemoteIPHBeatRemotePort, joiningServer.ID)
+
 	// まだ1台もjoinしていない場合head,tail両方に設定する
 	if c.Head == nil {
 		log.Printf("head join: %+v\n", joiningServer)
@@ -176,7 +187,6 @@ func (c *Coord) JoinNewServer(joiningServer JoiningServer, tailServer *JoinedSer
 	currentTailServer.next = joiningServer.ServerListenAddr
 	c.linkedServer[currentTail.ID] = currentTailServer
 	c.linkedServer[joiningServer.ID] = *newTailServer
-
 	log.Printf("new server join result: %+v\n", c.linkedServer)
 
 	return nil
@@ -196,4 +206,39 @@ func (c *Coord) ResolveGid(hoge int, gid *uint64) error {
 	}
 	*gid = ggid
 	return nil
+}
+
+// fcheckスタート
+func (c *Coord) fcheckStart(hBeatRemoteAddr string, serverId uint8) {
+	ackLocalAddr := util.AssigLocalAddr()
+	hBeatLocalAddr := util.AssigLocalAddr()
+	ch, err := fcheck.Start(fcheck.StartStruct{
+		// サーバーごとに別々のaddrを用意しないとダメそう
+		AckLocalIPAckLocalPort:       ackLocalAddr,
+		EpochNonce:                   uint64(serverId),
+		HBeatLocalIPHBeatLocalPort:   hBeatLocalAddr,
+		HBeatRemoteIPHBeatRemotePort: hBeatRemoteAddr,
+		LostMsgThresh:                3,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	c.serverHBeatAddr[hBeatRemoteAddr] = serverId
+	// どこでchを使うか
+	go func() {
+		for {
+			select {
+			case f := <-ch:
+				s := c.serverHBeatAddr[f.UDPIpPort]
+				log.Printf("Failure detected! server_%d\n", s)
+				fcheck.Stop()
+				// TODO:
+				// 死んだノードをnextとして持つノードの更新
+				// 死んだノードをprevとして持つノードの更新
+			case <-time.After(120 * time.Second):
+				log.Println("No failure detected within 20 seconds.")
+			}
+		}
+	}()
+	log.Printf("fcheck start: local %s, remote: %s\n", hBeatLocalAddr, hBeatRemoteAddr)
 }
