@@ -246,37 +246,55 @@ func (c *Coord) fcheckStart(hBeatRemoteAddr string, serverId uint8) {
 				delete(c.linkedServer, sid)
 				prevServer := deadServer.prev
 				nextServer := deadServer.next
-				// 死んだサーバーのprev.nextを死んだサーバーのnextに紐づける
-				prevLinkedServer := c.linkedServer[prevServer.ID]
-				prevLinkedServer.next = nextServer
-				c.linkedServer[prevServer.ID] = prevLinkedServer
-				// 死んだサーバーのnext.prevを死んだサーバーのprevに紐付ける
-				nextLinkedServer := c.linkedServer[nextServer.ID]
-				nextLinkedServer.prev = prevServer
-				c.linkedServer[nextServer.ID] = nextLinkedServer
+				// 死んだサーバーがheadの場合prevServerは存在しないのでスキップ
+				if prevServer != nil {
+					// 死んだサーバーのprev.nextを死んだサーバーのnextに紐づける
+					prevLinkedServer := c.linkedServer[prevServer.ID]
+					prevLinkedServer.next = nextServer
+					c.linkedServer[prevServer.ID] = prevLinkedServer
+				} else {
+					// prevServerが存在しない、つまりheadの時nextServerを新しいHeadに設定
+					c.Head = nextServer
+				}
+				// 死んだサーバーがtailの場合nextServerは存在しないのでスキップ
+				if nextServer != nil {
+					// 死んだサーバーのnext.prevを死んだサーバーのprevに紐付ける
+					nextLinkedServer := c.linkedServer[nextServer.ID]
+					nextLinkedServer.prev = prevServer
+					c.linkedServer[nextServer.ID] = nextLinkedServer
+				} else {
+					// nextServerが存在しない、つまりtailの時prevServerを新しいTailに設定
+					c.Tail = prevServer
+				}
 
 				// 死んだノードをnextとして持つノードの更新
-				// ServerListenAddr を使って通知を行う、必要な情報は次のnext
-				prevClient, err := rpc.Dial("tcp", prevServer.ServerListenAddr)
-				if err != nil {
-					log.Fatal(err)
-				}
+				if prevServer != nil {
+					// ServerListenAddr を使って通知を行う、必要な情報は次のnext
+					prevClient, err := rpc.Dial("tcp", prevServer.ServerListenAddr)
+					if err != nil {
+						log.Fatal(err)
+					}
 
-				var hoge int
-				// 1 -> 2 -> 3 のサーバー群のうち2が死んだ時1に対して3がnextになると伝える
-				err = prevClient.Call("Server.ReconfigNextServer", ReconfigRequest{*nextServer}, &hoge)
-				if err != nil {
-					log.Fatal(err)
+					var hoge int
+					// 1 -> 2 -> 3 のサーバー群のうち2が死んだ時1に対して3がnextになると伝える
+					err = prevClient.Call("Server.ReconfigNextServer", ReconfigRequest{nextServer}, &hoge)
+					if err != nil {
+						log.Fatal(err)
+					}
+
 				}
-				// 死んだノードをprevとして持つノードの更新
-				nextClient, err := rpc.Dial("tcp", nextServer.ServerListenAddr)
-				if err != nil {
-					log.Fatal(err)
-				}
-				// 1 -> 2 -> 3 のサーバー群のうち2が死んだ時3に対して1がprevになると伝える
-				err = nextClient.Call("Server.ReconfigPrevServer", ReconfigRequest{*prevServer}, &hoge)
-				if err != nil {
-					log.Fatal(err)
+				if nextServer != nil {
+					// 死んだノードをprevとして持つノードの更新
+					nextClient, err := rpc.Dial("tcp", nextServer.ServerListenAddr)
+					if err != nil {
+						log.Fatal(err)
+					}
+					var hoge int
+					// 1 -> 2 -> 3 のサーバー群のうち2が死んだ時3に対して1がprevになると伝える
+					err = nextClient.Call("Server.ReconfigPrevServer", ReconfigRequest{prevServer}, &hoge)
+					if err != nil {
+						log.Fatal(err)
+					}
 				}
 
 				log.Printf("reconfig server result: %+v\n", c.linkedServer)

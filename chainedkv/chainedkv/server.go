@@ -152,7 +152,7 @@ type (
 	}
 
 	ReconfigRequest struct {
-		Server JoinedServer
+		Server *JoinedServer
 	}
 )
 
@@ -239,7 +239,7 @@ func (s *Server) Start(serverId uint8, coordAddr string, serverAddr string, serv
 	// 新しくサーバーがジョインすることを通知
 	s.ackLocalAddr = util.AssigLocalAddr()
 	// テスト用にアドレスを固定
-	if serverId == 2 {
+	if serverId == 1 {
 		s.ackLocalAddr = hBeatRemteAddr
 	}
 	joiningServer := JoiningServer{
@@ -438,7 +438,7 @@ func (s *Server) ResolveGid(hoge int, gid *uint64) error {
 
 func (s *Server) ReconfigPrevServer(req ReconfigRequest, hoge *int) error {
 	log.Printf("replace prev server: %+v with %+v\n", s.prev, req.Server)
-	s.prev = &req.Server
+	s.prev = req.Server
 	*hoge = 1
 
 	s.initPrevServerClient()
@@ -447,12 +447,17 @@ func (s *Server) ReconfigPrevServer(req ReconfigRequest, hoge *int) error {
 
 func (s *Server) ReconfigNextServer(req ReconfigRequest, hoge *int) error {
 	log.Printf("replace next server: %+v with %+v\n", s.next, req.Server)
-	s.next = &req.Server
+	s.next = req.Server
 	*hoge = 1
+
+	s.initNextServerClient()
 	return nil
 }
 
 func (s *Server) initPrevServerClient() {
+	if s.prev == nil {
+		return
+	}
 	prevServerClient, err := rpc.Dial("tcp", s.prev.ServerListenAddr)
 	if err != nil {
 		log.Fatal(err)
@@ -462,6 +467,9 @@ func (s *Server) initPrevServerClient() {
 }
 
 func (s *Server) initNextServerClient() {
+	if s.next == nil {
+		return
+	}
 	nextServerClient, err := rpc.Dial("tcp", s.next.ServerListenAddr)
 	if err != nil {
 		log.Fatal(err)
