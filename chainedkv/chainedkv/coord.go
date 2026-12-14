@@ -70,11 +70,6 @@ type CoordConfig struct {
 	TracingIdentity     string
 }
 
-type LinkedServer struct {
-	prev string
-	next string
-}
-
 type Coord struct {
 	// clientが接続してくるip
 	clientAPIListenAddr string
@@ -94,6 +89,12 @@ type Coord struct {
 
 	// Addrとサーバーidを紐付ける
 	serverHBeatAddr map[string]uint8
+}
+
+type LinkedServer struct {
+	s    *JoinedServer
+	prev *JoinedServer
+	next *JoinedServer
 }
 
 type JoiningServer struct {
@@ -167,7 +168,10 @@ func (c *Coord) JoinNewServer(joiningServer JoiningServer, tailServer *JoinedSer
 	// まだ1台もjoinしていない場合head,tail両方に設定する
 	if c.Head == nil {
 		log.Printf("head join: %+v\n", joiningServer)
-		c.linkedServer[joiningServer.ID] = LinkedServer{}
+		joined := JoinedServer(joiningServer)
+		c.linkedServer[joiningServer.ID] = LinkedServer{
+			s: &joined,
+		}
 		head := JoinedServer(joiningServer)
 		c.Head = &head
 		c.Tail = &head
@@ -183,8 +187,12 @@ func (c *Coord) JoinNewServer(joiningServer JoiningServer, tailServer *JoinedSer
 
 	// どのサーバーがどのサーバーと繋がっているかを管理
 	currentTailServer := c.linkedServer[currentTail.ID]
-	newTailServer := &LinkedServer{prev: currentTail.ServerListenAddr}
-	currentTailServer.next = joiningServer.ServerListenAddr
+	joined := JoinedServer(joiningServer)
+	newTailServer := &LinkedServer{
+		s:    &joined,
+		prev: currentTailServer.s,
+	}
+	currentTailServer.next = &joined
 	c.linkedServer[currentTail.ID] = currentTailServer
 	c.linkedServer[joiningServer.ID] = *newTailServer
 	log.Printf("new server join result: %+v\n", c.linkedServer)
@@ -229,12 +237,49 @@ func (c *Coord) fcheckStart(hBeatRemoteAddr string, serverId uint8) {
 		for {
 			select {
 			case f := <-ch:
-				s := c.serverHBeatAddr[f.UDPIpPort]
-				log.Printf("Failure detected! server_%d\n", s)
-				fcheck.Stop()
-				// TODO:
+				sid := c.serverHBeatAddr[f.UDPIpPort]
+				log.Printf("Failure detected! server_%d\n", sid)
+				// 現状はタイムアウトしたらライブラリ側で止まるのでStop()を呼ぶ必要はない
+				// fcheck.Stop()
+				deadServer := c.linkedServer[sid]
+				// 死んだサーバーを監視下から外しprev・nextを繋ぐ
+				delete(c.linkedServer, sid)
+				prevServer := deadServer.prev
+				nextServer := deadServer.next
+				// 死んだサーバーのprev.nextを死んだサーバーのnextに紐づける
+				prevLinkedServer := c.linkedServer[prevServer.ID]
+				prevLinkedServer.next = nextServer
+				c.linkedServer[prevServer.ID] = prevLinkedServer
+				// 死んだサーバーのnext.prevを死んだサーバーのprevに紐付ける
+				nextLinkedServer := c.linkedServer[nextServer.ID]
+				nextLinkedServer.prev = prevServer
+				c.linkedServer[nextServer.ID] = nextLinkedServer
+
 				// 死んだノードをnextとして持つノードの更新
+				// ServerListenAddr を使って通知を行う、必要な情報は次のnext
+				prevClient, err := rpc.Dial("tcp", prevServer.ServerListenAddr)
+				if err != nil {
+					log.Fatal(err)
+				}
+
+				var hoge int
+				// 1 -> 2 -> 3 のサーバー群のうち2が死んだ時1に対して3がnextになると伝える
+				err = prevClient.Call("Server.ReconfigNextServer", ReconfigRequest{*nextServer}, &hoge)
+				if err != nil {
+					log.Fatal(err)
+				}
 				// 死んだノードをprevとして持つノードの更新
+				nextClient, err := rpc.Dial("tcp", nextServer.ServerListenAddr)
+				if err != nil {
+					log.Fatal(err)
+				}
+				// 1 -> 2 -> 3 のサーバー群のうち2が死んだ時3に対して1がprevになると伝える
+				err = nextClient.Call("Server.ReconfigPrevServer", ReconfigRequest{*prevServer}, &hoge)
+				if err != nil {
+					log.Fatal(err)
+				}
+
+				log.Printf("reconfig server result: %+v\n", c.linkedServer)
 			case <-time.After(120 * time.Second):
 				log.Println("No failure detected within 20 seconds.")
 			}

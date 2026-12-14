@@ -150,6 +150,10 @@ type (
 		Opid     uint32
 		Gid      uint64
 	}
+
+	ReconfigRequest struct {
+		Server JoinedServer
+	}
 )
 
 const (
@@ -235,7 +239,7 @@ func (s *Server) Start(serverId uint8, coordAddr string, serverAddr string, serv
 	// 新しくサーバーがジョインすることを通知
 	s.ackLocalAddr = util.AssigLocalAddr()
 	// テスト用にアドレスを固定
-	if serverId == 3 {
+	if serverId == 2 {
 		s.ackLocalAddr = hBeatRemteAddr
 	}
 	joiningServer := JoiningServer{
@@ -254,11 +258,7 @@ func (s *Server) Start(serverId uint8, coordAddr string, serverAddr string, serv
 
 	// 自分自身がheadでない場合既存tailに対して自分が新しいtailであることを伝える
 	if currentTail.ID > 0 {
-		prevServerClient, err := rpc.Dial("tcp", s.prev.ServerListenAddr)
-		if err != nil {
-			log.Fatal(err)
-		}
-		s.prevServerClient = prevServerClient
+		s.initPrevServerClient()
 		var hoge int
 		err = s.prevServerClient.Call("Server.RegisterSuccessor", JoinedServer(joiningServer), &hoge)
 		if err != nil {
@@ -426,11 +426,7 @@ func (s *Server) RegisterSuccessor(newServer JoinedServer, hoge *int) error {
 	log.Printf("server_%d add %+v as successor\n", s.serverId, newServer)
 	*hoge = 1
 
-	client, err := rpc.Dial("tcp", s.next.ServerListenAddr)
-	if err != nil {
-		return err
-	}
-	s.nextServerClient = client
+	s.initNextServerClient()
 	return nil
 }
 
@@ -438,4 +434,38 @@ func (s *Server) ResolveGid(hoge int, gid *uint64) error {
 	log.Println("receive resolve gid request")
 	*gid = s.gid.Load()
 	return nil
+}
+
+func (s *Server) ReconfigPrevServer(req ReconfigRequest, hoge *int) error {
+	log.Printf("replace prev server: %+v with %+v\n", s.prev, req.Server)
+	s.prev = &req.Server
+	*hoge = 1
+
+	s.initPrevServerClient()
+	return nil
+}
+
+func (s *Server) ReconfigNextServer(req ReconfigRequest, hoge *int) error {
+	log.Printf("replace next server: %+v with %+v\n", s.next, req.Server)
+	s.next = &req.Server
+	*hoge = 1
+	return nil
+}
+
+func (s *Server) initPrevServerClient() {
+	prevServerClient, err := rpc.Dial("tcp", s.prev.ServerListenAddr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	s.prevServerClient = prevServerClient
+	log.Printf("prev server: %s\n", s.prev.ServerListenAddr)
+}
+
+func (s *Server) initNextServerClient() {
+	nextServerClient, err := rpc.Dial("tcp", s.next.ServerListenAddr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	s.nextServerClient = nextServerClient
+	log.Printf("next server: %s\n", s.next.ServerListenAddr)
 }

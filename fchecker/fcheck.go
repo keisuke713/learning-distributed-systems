@@ -57,6 +57,9 @@ type StartStruct struct {
 }
 
 var (
+	// TODO:グローバルにおくと一つのノードの監視が止まる段階で全てのノードの監視が止まってしまう
+	// だが関数内で定義するとStop()内で使えない
+	// 現状は指定した回数タイムアウトすると自動で終了するからクライアント側でstopする必要がない
 	ctx, cancel = context.WithCancel(context.TODO())
 )
 
