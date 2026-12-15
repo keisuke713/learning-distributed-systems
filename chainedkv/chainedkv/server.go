@@ -239,7 +239,7 @@ func (s *Server) Start(serverId uint8, coordAddr string, serverAddr string, serv
 	// 新しくサーバーがジョインすることを通知
 	s.ackLocalAddr = util.AssigLocalAddr()
 	// テスト用にアドレスを固定
-	if serverId == 1 {
+	if serverId == 3 {
 		s.ackLocalAddr = hBeatRemteAddr
 	}
 	joiningServer := JoiningServer{

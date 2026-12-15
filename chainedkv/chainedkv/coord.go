@@ -232,7 +232,6 @@ func (c *Coord) fcheckStart(hBeatRemoteAddr string, serverId uint8) {
 		log.Fatal(err)
 	}
 	c.serverHBeatAddr[hBeatRemoteAddr] = serverId
-	// どこでchを使うか
 	go func() {
 		for {
 			select {
