@@ -249,7 +249,7 @@ func (s *Server) Start(serverId uint8, coordAddr string, serverAddr string, serv
 	// 新しくサーバーがジョインすることを通知
 	s.ackLocalAddr = util.AssigLocalAddr()
 	// テスト用にアドレスを固定
-	if serverId == 2 {
+	if serverId == 3 {
 		s.ackLocalAddr = hBeatRemteAddr
 	}
 	joiningServer := JoiningServer{
@@ -396,7 +396,7 @@ func (s *Server) Get(req ServerRequest, opId *uint32) error {
 	gid := s.gid.Load()
 
 	go func(req ServerRequest, gid uint64) {
-		if s.serverId == 2 {
+		if s.serverId == 3 {
 			log.Printf("server_%d hang tail\n", s.serverId)
 			for {
 			}
@@ -448,23 +448,41 @@ func (s *Server) ReceivePutRequest(req ServerServerRequest, res *uint32) error {
 	s.opID[req.ClientID] = req.Opid
 	s.gid.Swap(req.Gid)
 	// opIDを更新しておかないとGetでも同じ値が採番されてしまうのです。。。
-	if s.serverId == 2 {
+	if s.serverId == 3 {
 		log.Printf("server_%d hang tail\n", s.serverId)
 		for {
 		}
 	}
 
 	s.keyValue[req.ClientID][req.Key] = req.Value
+	s.hist[req.ClientID][req.Opid] = true
 	if s.nextServerClient == nil {
 		return nil
 	}
+	// tailでない時のみpendingに追加する
+	s.pending[req.ClientID][req.Opid] = true
 	// tail以外のサーバーの場合次のサーバーにリクエストを送る
 	var hoge uint32
 	req.ServerId = s.serverId
 	// TODO: client.Go を使ってキャンセルできるようにする
-	err := s.nextServerClient.Call("Server.ReceivePutRequest", req, &hoge)
-	if err != nil {
-		log.Fatal("failed to call ReceivePutRequest", req)
+	ctx, cancel := context.WithCancelCause(context.TODO())
+	call := s.nextServerClient.Go("Server.ReceivePutRequest", req, &hoge, make(chan *rpc.Call, 1))
+	s.cancel[req.ClientID][req.Opid] = cancel
+	log.Printf("set cancel func: server_%d, cancel map: %+v\n", s.serverId, s.cancel)
+	select {
+	case <-ctx.Done():
+		cause := context.Cause(ctx)
+		// successorが死んだのが原因で処理が進まなかった場合はやり直す
+		if strings.Contains(cause.Error(), ErrSuccessorDied.Error()) {
+			log.Printf("server_%d re send put request forward, req: %+v\n", s.serverId, req)
+			s.ReceivePutRequest(req, res)
+			// caller:putforwardの方でもコールバックをクライアントに二重で送ってしまうためreturnする
+			return nil
+		}
+	case c := <-call.Done:
+		if c.Error != nil {
+			log.Fatal(c.Error)
+		}
 	}
 	*res = hoge
 	log.Printf("server_%d receive put response\n", s.serverId)
@@ -549,7 +567,7 @@ func (s *Server) initNextServerClient() {
 
 // pendingにもhistにもあるものがtailに送ったけどレスポンスが来ていないもの
 func (s *Server) ReconfigPendingRequest(hoge string, fuga *int) error {
-	log.Printf("s.cancel: %+v\n", s.cancel)
+	log.Printf("server_%d pending: %+v, hist: %+v, cancel: %+v\n", s.serverId, s.pending, s.hist, s.cancel)
 	for clientID, keyValue := range s.hist {
 		for opid := range s.pending[clientID] {
 			if _, ok := keyValue[opid]; ok {

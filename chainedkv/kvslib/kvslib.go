@@ -205,7 +205,7 @@ func (d *KVS) Put(tracer *tracing.Tracer, clientId string, key string, value str
 	if err != nil {
 		return 0, err
 	}
-	d.getPending[objID] = RequestLog{key, value}
+	d.putPending[objID] = RequestLog{key, value}
 	return uint32(objID), nil
 }
 
