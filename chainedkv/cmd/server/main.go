@@ -10,7 +10,7 @@ import (
 )
 
 func main() {
-	for i := 1; i < 4; i++ {
+	for i := 1; i < 3; i++ {
 		if i > 1 {
 			time.Sleep(1 * time.Second)
 		}

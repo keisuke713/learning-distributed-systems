@@ -23,7 +23,7 @@ func main() {
 	})
 
 	serverIPPort := []string{"127.0.0.1:1236", "127.0.0.1:12366"}
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 1; i++ {
 		if i > 0 {
 			time.Sleep(1 * time.Second)
 		}
@@ -39,9 +39,12 @@ func main() {
 			op, err := client.Put(tracer, clientID, key, val)
 			util.CheckErr(err, "Error putting value %v, opId: %v\b", err, op)
 
+			log.Printf("put op: %+v, err: %+v, next get request\n", op, err)
+
 			// Get a key's value
 			op, err = client.Get(tracer, clientID, key)
 			util.CheckErr(err, "Error getting value %v, opId: %v\b", err, op)
+			log.Printf("get op: %+v, err: %+v, next\n", op, err)
 
 			for j := 0; j < 2; j++ {
 				result := <-notifCh

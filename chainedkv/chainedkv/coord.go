@@ -152,6 +152,7 @@ func (c *Coord) ResolveHeadAddr(hoge int, addr *string) error {
 }
 
 func (c *Coord) ResolveTailAddr(hoge int, addr *string) error {
+	log.Printf("current tail: %+v\n", c.Tail)
 	if c.Tail == nil {
 		return fmt.Errorf("tail is nil")
 	}
@@ -296,7 +297,36 @@ func (c *Coord) fcheckStart(hBeatRemoteAddr string, serverId uint8) {
 					}
 				}
 
+				// 新tailに対してpendingの整理
+				if prevServer != nil && nextServer == nil {
+					// ServerListenAddr を使って通知を行う、必要な情報は次のnext
+					prevClient, err := rpc.Dial("tcp", prevServer.ServerListenAddr)
+					if err != nil {
+						log.Fatal(err)
+					}
+
+					var hoge int
+					// pending(tail から返信が来ていないもの)のうちすでに自身が持っている内容のものを削除する
+					err = prevClient.Call("Server.ReconfigPendingRequest", "", &hoge)
+					if err != nil {
+						log.Fatal(err)
+					}
+				}
+
 				log.Printf("reconfig server result: %+v\n", c.linkedServer)
+
+				// kvslibに対して通知を送る、現在の実装はkvslibからリクエストを送るたびにcoordにheeaとtailを問い合わせているから
+				// どのサーバーが死んだかは伝えないが、再送信が必要なので通知を行う
+				// sorry coord_configに使えそうなのがなかったので一旦ベタ書き
+				clientClient, err := rpc.Dial("tcp", "127.0.0.1:12355")
+				if err != nil {
+					log.Fatal(err)
+				}
+				var hoge int
+				err = clientClient.Call("KVS.NotifyServerDead", "", &hoge)
+				if err != nil {
+					log.Fatal(err)
+				}
 			case <-time.After(120 * time.Second):
 				log.Println("No failure detected within 20 seconds.")
 			}

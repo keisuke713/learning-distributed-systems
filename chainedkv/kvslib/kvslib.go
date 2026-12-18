@@ -72,6 +72,11 @@ type ResultStruct struct {
 	Result string
 }
 
+type RequestLog struct {
+	Key   string
+	Value string
+}
+
 type KVS struct {
 	notifyCh NotifyChannel
 	tracer   *tracing.Tracer
@@ -79,7 +84,7 @@ type KVS struct {
 	// dialしているcoord側のアドレス
 	coordClient *rpc.Client
 	// serverからのリクエストを待つ
-	localHeadServerIPPort string
+	localServerIPPort string
 	// dialしているHead側のアドレス
 	remoteHeadServerAddr string
 	headServerClient     *rpc.Client
@@ -88,11 +93,16 @@ type KVS struct {
 	tailServerClient     *rpc.Client
 
 	serverListener net.Listener
+
+	// serverからopid返ってきたけど値が返ってきていない
+	putPending map[uint32]RequestLog
+	getPending map[uint32]RequestLog
 }
 
 func NewKVS() *KVS {
 	return &KVS{
-		notifyCh: nil,
+		putPending: make(map[uint32]RequestLog),
+		getPending: make(map[uint32]RequestLog),
 	}
 }
 
@@ -105,7 +115,7 @@ func (d *KVS) Start(localTracer *tracing.Tracer, clientId string, coordIPPort st
 	d.notifyCh = make(NotifyChannel, chCapacity)
 	d.tracer = localTracer
 	d.clientId = clientId
-	d.localHeadServerIPPort = localHeadServerIPPort
+	d.localServerIPPort = localHeadServerIPPort
 
 	client, err := rpc.Dial("tcp", coordIPPort)
 	if err != nil {
@@ -118,14 +128,24 @@ func (d *KVS) Start(localTracer *tracing.Tracer, clientId string, coordIPPort st
 	// KVSインスタンスごとにサーバーを立ち上げる
 	s := rpc.NewServer()
 	s.Register(d)
-	l, err := net.Listen("tcp", localHeadServerIPPort)
+	l, err := net.Listen("tcp", d.localServerIPPort)
 	if err != nil {
 		log.Fatal("failed to listen: ", err)
 	}
 	// TODO: Stopした時Accept処理を終了させるようにする
 	go s.Accept(l)
-	log.Printf("server listener: %s\n", localHeadServerIPPort)
+	log.Printf("server listener: %s\n", d.localServerIPPort)
 	d.serverListener = l
+
+	// coordからの通知を受信する
+	coordS := rpc.NewServer()
+	coordS.Register(d)
+	coordL, err := net.Listen("tcp", localCoordIPPort)
+	if err != nil {
+		log.Fatal("failed to listen: ", err)
+	}
+	go coordS.Accept(coordL)
+	log.Printf("coord listener: %s\n", localCoordIPPort)
 
 	return d.notifyCh, nil
 }
@@ -148,14 +168,16 @@ func (d *KVS) Get(tracer *tracing.Tracer, clientId string, key string) (uint32, 
 	req := chainedkv.ServerRequest{
 		ClientID:        clientId,
 		Key:             key,
-		CallBackAddress: d.localHeadServerIPPort,
+		CallBackAddress: d.localServerIPPort,
 	}
 	var objID uint32
 	err = client.Call("Server.Get", req, &objID)
 	if err != nil {
 		return 0, err
 	}
-	return uint32(objID), nil
+	d.getPending[objID] = RequestLog{key, ""}
+	log.Printf("set get pending: %+v\n", d.getPending)
+	return objID, nil
 }
 
 // Put non-blocking request from the client to update the value associated with a key.
@@ -176,13 +198,14 @@ func (d *KVS) Put(tracer *tracing.Tracer, clientId string, key string, value str
 		ClientID:        clientId,
 		Key:             key,
 		Value:           value,
-		CallBackAddress: d.localHeadServerIPPort,
+		CallBackAddress: d.localServerIPPort,
 	}
 	var objID uint32
 	err = client.Call("Server.Put", req, &objID)
 	if err != nil {
 		return 0, err
 	}
+	d.getPending[objID] = RequestLog{key, value}
 	return uint32(objID), nil
 }
 
@@ -203,11 +226,44 @@ func (d *KVS) Stop() {
 // Put/Getの結果を受信しchannelに送信する
 func (d *KVS) ReceiveResult(res chainedkv.ResultStruct, hoge *int) error {
 	log.Printf("clientID: %s receive res: %+v\n", d.clientId, res)
+	// 返信が返ってきたのでペンディングリストから削除する
+	delete(d.getPending, res.OpId)
+	delete(d.putPending, res.OpId)
 	d.notifyCh <- ResultStruct(res)
 	// TODO
 	// 今回のget以外の結果が返ってきた時discardする
 	// for文にしておく
 	*hoge = 1
+	return nil
+}
+
+// サーバーが死んだ通知を受け取る
+func (d *KVS) NotifyServerDead(hoge string, fuga *int) error {
+	log.Printf("server dead: get pendng: %+v\n", d.getPending)
+	// getPendingに入っているものを再度送信する
+	tailServerAddr := d.fetchTailServerAddr()
+	client, err := d.getOrDialTailServer(tailServerAddr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	// TODO: mapを使うとobjIDをソートできない
+	for k, v := range d.getPending {
+		delete(d.getPending, k)
+		var objID uint32
+		log.Printf("re send get request: %+v to %s\n", v, tailServerAddr)
+		err := client.Call("Server.Get", chainedkv.ServerRequest{
+			ClientID:        d.clientId,
+			Key:             v.Key,
+			CallBackAddress: d.localServerIPPort,
+		}, &objID)
+		if err != nil {
+			log.Fatal(err)
+		}
+		d.getPending[objID] = v
+	}
+	// TODO
+	// 例えtailが死んだ時でもputが完了していない可能性もあるので一度getして再度送信する
+	// 真ん中のサーバーが死んだ時は不要なのか？
 	return nil
 }
 

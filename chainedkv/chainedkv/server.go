@@ -1,12 +1,15 @@
 package chainedkv
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"learning-distributed-systems/chainedkv/util"
 	fcheck "learning-distributed-systems/fchecker"
 	"log"
 	"net"
 	"net/rpc"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -156,10 +159,7 @@ type (
 	}
 )
 
-const (
-	GetRequestType = iota
-	PutRequestType
-)
+var ErrSuccessorDied = errors.New("successor died")
 
 type Server struct {
 	serverId uint8
@@ -180,10 +180,8 @@ type Server struct {
 	prevServerClient *rpc.Client
 	// nextサーバーにdialするためのクライアント
 	nextServerClient *rpc.Client
-	// clientごとにkervalueを持つ
-	keyValue map[string]map[string]string
-	opID     map[string]uint32
-	gid      atomic.Uint64
+	opID             map[string]uint32
+	gid              atomic.Uint64
 
 	prev *JoinedServer
 	next *JoinedServer
@@ -192,6 +190,15 @@ type Server struct {
 
 	// fcheck用、coordからハートビートを受け取る
 	ackLocalAddr string
+
+	// 自身にはリクエストが来ているがtailがまだ処理していないリクエスト
+	pending map[string]map[uint32]bool
+	// 自身がすでに処理したリクエスト
+	hist map[string]map[uint32]bool
+	// clientごとにkervalueを持つ
+	keyValue map[string]map[string]string
+	// clientごとに実行中のputのキャンセルfuncを持つ
+	cancel map[string]map[uint32]context.CancelCauseFunc
 }
 
 func NewServer() *Server {
@@ -199,6 +206,9 @@ func NewServer() *Server {
 		keyValue:     make(map[string]map[string]string),
 		opID:         make(map[string]uint32),
 		clientClient: make(map[string]*rpc.Client),
+		pending:      make(map[string]map[uint32]bool),
+		hist:         make(map[string]map[uint32]bool),
+		cancel:       make(map[string]map[uint32]context.CancelCauseFunc),
 	}
 }
 
@@ -212,13 +222,13 @@ func (s *Server) Start(serverId uint8, coordAddr string, serverAddr string, serv
 	s.tracer = strace
 
 	// clientからのリクエストを待つ
-	// TODO: xxxServerに改名
 	clientServer := rpc.NewServer()
 	clientServer.Register(s)
 	l, err := net.Listen("tcp", clientListenAddr)
 	if err != nil {
 		return err
 	}
+	// putをhangさせてもgetリクエストは別goroutineだから動く
 	go clientServer.Accept(l)
 
 	// 他のサーバーからのリクエストを待つ
@@ -239,7 +249,7 @@ func (s *Server) Start(serverId uint8, coordAddr string, serverAddr string, serv
 	// 新しくサーバーがジョインすることを通知
 	s.ackLocalAddr = util.AssigLocalAddr()
 	// テスト用にアドレスを固定
-	if serverId == 3 {
+	if serverId == 2 {
 		s.ackLocalAddr = hBeatRemteAddr
 	}
 	joiningServer := JoiningServer{
@@ -284,6 +294,15 @@ func (s *Server) Put(req ServerRequest, opId *uint32) error {
 	if _, ok := s.keyValue[req.ClientID]; !ok {
 		s.keyValue[req.ClientID] = make(map[string]string)
 	}
+	if _, ok := s.pending[req.ClientID]; !ok {
+		s.pending[req.ClientID] = make(map[uint32]bool)
+	}
+	if _, ok := s.hist[req.ClientID]; !ok {
+		s.hist[req.ClientID] = make(map[uint32]bool)
+	}
+	if _, ok := s.cancel[req.ClientID]; !ok {
+		s.cancel[req.ClientID] = make(map[uint32]context.CancelCauseFunc)
+	}
 
 	s.opID[req.ClientID] += 1
 	*opId = s.opID[req.ClientID]
@@ -299,8 +318,16 @@ func (s *Server) Put(req ServerRequest, opId *uint32) error {
 	gid++
 	s.gid.Store(gid)
 
-	go func(req ServerRequest, gid uint64) {
-		s.keyValue[req.ClientID][req.Key] = req.Value
+	go s.putForward(req, gid, s.opID[req.ClientID])
+
+	return nil
+}
+
+func (s *Server) putForward(req ServerRequest, gid uint64, opid uint32) {
+	s.keyValue[req.ClientID][req.Key] = req.Value
+	s.pending[req.ClientID][opid] = true
+	s.hist[req.ClientID][opid] = true
+	if s.nextServerClient != nil {
 		// successor にputの内容を伝える
 		serverReq := ServerServerRequest{
 			ServerId: s.serverId,
@@ -310,37 +337,52 @@ func (s *Server) Put(req ServerRequest, opId *uint32) error {
 			Opid:     s.opID[req.ClientID],
 			Gid:      gid,
 		}
-		if s.nextServerClient != nil {
-			var fuga uint32
-			err := s.nextServerClient.Call("Server.ReceivePutRequest", serverReq, &fuga)
-			if err != nil {
-				log.Fatal(err)
+		var fuga uint32
+		ctx, cancel := context.WithCancelCause(context.TODO())
+		call := s.nextServerClient.Go("Server.ReceivePutRequest", serverReq, &fuga, make(chan *rpc.Call, 1))
+		s.cancel[req.ClientID][opid] = cancel
+		log.Printf("set cancel func: server_%d, cancel map: %+v\n", s.serverId, s.cancel)
+
+		select {
+		case <-ctx.Done():
+			cause := context.Cause(ctx)
+			// successorが死んだのが原因で処理が進まなかった場合はやり直す
+			if strings.Contains(cause.Error(), ErrSuccessorDied.Error()) {
+				log.Printf("server_%d re send put request forward, req: %+v\n", s.serverId, req)
+				s.putForward(req, gid, opid)
+				// caller:putforwardの方でもコールバックをクライアントに二重で送ってしまうためreturnする
+				return
+			}
+		case c := <-call.Done:
+			if c.Error != nil {
+				log.Fatal(c.Error)
 			}
 		}
-		res := ResultStruct{
-			OpId:   s.opID[req.ClientID],
-			GId:    gid,
-			Result: req.Value,
-		}
-		// RPCはrequest/responseが1:1のため追加でレスポンスを送ることができない
-		client, err := s.getOrDialClient(req.ClientID, req.CallBackAddress)
-		if err != nil {
-			log.Fatal(err)
-		}
-		// TODO: hoge変える
-		var hoge int
-		err = client.Call("KVS.ReceiveResult", res, &hoge)
-		if err != nil {
-			log.Fatal("failed to call kvslib: ", err)
-		}
-		log.Printf("receive response: %d from kvslib\n", hoge)
-	}(req, gid)
-
-	return nil
+	}
+	// tail->others を介してレスポンスが来たのでpendingから削除
+	delete(s.pending[req.ClientID], opid)
+	res := ResultStruct{
+		OpId:   s.opID[req.ClientID],
+		GId:    gid,
+		Result: req.Value,
+	}
+	// TODO: 論文通りtailが行う
+	// RPCはrequest/responseが1:1のため追加でレスポンスを送ることができない
+	client, err := s.getOrDialClient(req.ClientID, req.CallBackAddress)
+	if err != nil {
+		log.Fatal(err)
+	}
+	// TODO: hoge変える
+	var hoge int
+	err = client.Call("KVS.ReceiveResult", res, &hoge)
+	if err != nil {
+		log.Fatal("failed to call kvslib: ", err)
+	}
+	log.Printf("receive response: %d from kvslib\n", hoge)
 }
 
 func (s *Server) Get(req ServerRequest, opId *uint32) error {
-	log.Printf("receive get request: %+v\n", req)
+	log.Printf("server_%d receive get request: %+v\n", s.serverId, req)
 	// まだ一度も値をputしていない場合mapを初期化する
 	if _, ok := s.keyValue[req.ClientID]; !ok {
 		s.keyValue[req.ClientID] = make(map[string]string)
@@ -354,6 +396,11 @@ func (s *Server) Get(req ServerRequest, opId *uint32) error {
 	gid := s.gid.Load()
 
 	go func(req ServerRequest, gid uint64) {
+		if s.serverId == 2 {
+			log.Printf("server_%d hang tail\n", s.serverId)
+			for {
+			}
+		}
 		res := ResultStruct{
 			OpId:   s.opID[req.ClientID],
 			GId:    gid,
@@ -388,9 +435,24 @@ func (s *Server) ReceivePutRequest(req ServerServerRequest, res *uint32) error {
 	if _, ok := s.keyValue[req.ClientID]; !ok {
 		s.keyValue[req.ClientID] = make(map[string]string)
 	}
+	if _, ok := s.pending[req.ClientID]; !ok {
+		s.pending[req.ClientID] = make(map[uint32]bool)
+	}
+	if _, ok := s.hist[req.ClientID]; !ok {
+		s.hist[req.ClientID] = make(map[uint32]bool)
+	}
+	if _, ok := s.cancel[req.ClientID]; !ok {
+		s.cancel[req.ClientID] = make(map[uint32]context.CancelCauseFunc)
+	}
 
 	s.opID[req.ClientID] = req.Opid
 	s.gid.Swap(req.Gid)
+	// opIDを更新しておかないとGetでも同じ値が採番されてしまうのです。。。
+	if s.serverId == 2 {
+		log.Printf("server_%d hang tail\n", s.serverId)
+		for {
+		}
+	}
 
 	s.keyValue[req.ClientID][req.Key] = req.Value
 	if s.nextServerClient == nil {
@@ -399,11 +461,13 @@ func (s *Server) ReceivePutRequest(req ServerServerRequest, res *uint32) error {
 	// tail以外のサーバーの場合次のサーバーにリクエストを送る
 	var hoge uint32
 	req.ServerId = s.serverId
+	// TODO: client.Go を使ってキャンセルできるようにする
 	err := s.nextServerClient.Call("Server.ReceivePutRequest", req, &hoge)
 	if err != nil {
-		return nil
+		log.Fatal("failed to call ReceivePutRequest", req)
 	}
 	*res = hoge
+	log.Printf("server_%d receive put response\n", s.serverId)
 
 	return nil
 }
@@ -456,6 +520,7 @@ func (s *Server) ReconfigNextServer(req ReconfigRequest, hoge *int) error {
 
 func (s *Server) initPrevServerClient() {
 	if s.prev == nil {
+		s.prevServerClient = nil
 		return
 	}
 	prevServerClient, err := rpc.Dial("tcp", s.prev.ServerListenAddr)
@@ -468,6 +533,7 @@ func (s *Server) initPrevServerClient() {
 
 func (s *Server) initNextServerClient() {
 	if s.next == nil {
+		s.nextServerClient = nil
 		return
 	}
 	nextServerClient, err := rpc.Dial("tcp", s.next.ServerListenAddr)
@@ -476,4 +542,32 @@ func (s *Server) initNextServerClient() {
 	}
 	s.nextServerClient = nextServerClient
 	log.Printf("next server: %s\n", s.next.ServerListenAddr)
+}
+
+// tailに送ったけど返ってきていないリクエストの整理をする
+// head[1, 2, 3] -> middle[1, 2] -> tail[1]
+
+// pendingにもhistにもあるものがtailに送ったけどレスポンスが来ていないもの
+func (s *Server) ReconfigPendingRequest(hoge string, fuga *int) error {
+	log.Printf("s.cancel: %+v\n", s.cancel)
+	for clientID, keyValue := range s.hist {
+		for opid := range s.pending[clientID] {
+			if _, ok := keyValue[opid]; ok {
+				// すでにhistに存在しているものなのでpendingとして持っておく必要はない
+				delete(s.pending[clientID], opid)
+				cancel := s.cancel[clientID][opid]
+				cancel(ErrSuccessorDied)
+			}
+		}
+	}
+	// // 新tailがpendingを整理して一つずつprevにレスポンスを送っていくからここ要らないかも
+	// if s.prevServerClient != nil {
+	// 	var piyo int
+	// 	err := s.prevServerClient.Call("Server.ReconfigPendingRequest", "", &piyo)
+	// 	if err != nil {
+	// 		log.Fatal(err)
+	// 	}
+	// }
+	log.Printf("server_%d pending: %+v, hist: %+v\n", s.serverId, s.pending, s.hist)
+	return nil
 }
