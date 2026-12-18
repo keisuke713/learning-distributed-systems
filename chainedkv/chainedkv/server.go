@@ -146,12 +146,13 @@ type (
 	}
 
 	ServerServerRequest struct {
-		ServerId uint8
-		ClientID string
-		Key      string
-		Value    string
-		Opid     uint32
-		Gid      uint64
+		ServerId        uint8
+		ClientID        string
+		Key             string
+		Value           string
+		Opid            uint32
+		Gid             uint64
+		CallBackAddress string
 	}
 
 	ReconfigRequest struct {
@@ -330,12 +331,13 @@ func (s *Server) putForward(req ServerRequest, gid uint64, opid uint32) {
 	if s.nextServerClient != nil {
 		// successor にputの内容を伝える
 		serverReq := ServerServerRequest{
-			ServerId: s.serverId,
-			ClientID: req.ClientID,
-			Key:      req.Key,
-			Value:    req.Value,
-			Opid:     s.opID[req.ClientID],
-			Gid:      gid,
+			ServerId:        s.serverId,
+			ClientID:        req.ClientID,
+			Key:             req.Key,
+			Value:           req.Value,
+			Opid:            s.opID[req.ClientID],
+			Gid:             gid,
+			CallBackAddress: req.CallBackAddress,
 		}
 		var fuga uint32
 		ctx, cancel := context.WithCancelCause(context.TODO())
@@ -361,24 +363,6 @@ func (s *Server) putForward(req ServerRequest, gid uint64, opid uint32) {
 	}
 	// tail->others を介してレスポンスが来たのでpendingから削除
 	delete(s.pending[req.ClientID], opid)
-	res := ResultStruct{
-		OpId:   s.opID[req.ClientID],
-		GId:    gid,
-		Result: req.Value,
-	}
-	// TODO: 論文通りtailが行う
-	// RPCはrequest/responseが1:1のため追加でレスポンスを送ることができない
-	client, err := s.getOrDialClient(req.ClientID, req.CallBackAddress)
-	if err != nil {
-		log.Fatal(err)
-	}
-	// TODO: hoge変える
-	var hoge int
-	err = client.Call("KVS.ReceiveResult", res, &hoge)
-	if err != nil {
-		log.Fatal("failed to call kvslib: ", err)
-	}
-	log.Printf("receive response: %d from kvslib\n", hoge)
 }
 
 func (s *Server) Get(req ServerRequest, opId *uint32) error {
@@ -447,16 +431,34 @@ func (s *Server) ReceivePutRequest(req ServerServerRequest, res *uint32) error {
 
 	s.opID[req.ClientID] = req.Opid
 	s.gid.Swap(req.Gid)
-	// opIDを更新しておかないとGetでも同じ値が採番されてしまうのです。。。
-	if s.serverId == 3 {
-		log.Printf("server_%d hang tail\n", s.serverId)
-		for {
-		}
-	}
 
 	s.keyValue[req.ClientID][req.Key] = req.Value
 	s.hist[req.ClientID][req.Opid] = true
 	if s.nextServerClient == nil {
+		res := ResultStruct{
+			OpId:   s.opID[req.ClientID],
+			GId:    req.Gid,
+			Result: req.Value,
+		}
+
+		// RPCはrequest/responseが1:1のため追加でレスポンスを送ることができない
+		client, err := s.getOrDialClient(req.ClientID, req.CallBackAddress)
+		if err != nil {
+			log.Fatal(err)
+		}
+		// TODO: hoge変える
+		var hoge int
+		err = client.Call("KVS.ReceiveResult", res, &hoge)
+		if err != nil {
+			log.Fatal("failed to call kvslib: ", err)
+		}
+		log.Printf("receive response: %d from kvslib\n", hoge)
+		// opIDを更新しておかないとGetでも同じ値が採番されてしまうのです。。。
+		if s.serverId == 3 {
+			log.Printf("server_%d hang tail\n", s.serverId)
+			for {
+			}
+		}
 		return nil
 	}
 	// tailでない時のみpendingに追加する
