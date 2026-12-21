@@ -95,6 +95,8 @@ type KVS struct {
 	serverListener net.Listener
 
 	// serverからopid返ってきたけど値が返ってきていない
+	// opidでなくkeyごとに管理しようとしたが(そうすることでサーバーから返信が来ていないやつも再送信できる)
+	// 実際のresultはopid,valueのみ返ってくるためpendingから削除することができない
 	putPending map[uint32]RequestLog
 	getPending map[uint32]RequestLog
 }
@@ -206,6 +208,7 @@ func (d *KVS) Put(tracer *tracing.Tracer, clientId string, key string, value str
 		return 0, err
 	}
 	d.putPending[objID] = RequestLog{key, value}
+	log.Printf("set put pending: %+v\n", d.putPending)
 	return uint32(objID), nil
 }
 
@@ -239,19 +242,39 @@ func (d *KVS) ReceiveResult(res chainedkv.ResultStruct, hoge *int) error {
 
 // サーバーが死んだ通知を受け取る
 func (d *KVS) NotifyServerDead(hoge string, fuga *int) error {
-	log.Printf("server dead: get pendng: %+v\n", d.getPending)
-	// getPendingに入っているものを再度送信する
+	log.Printf("server dead: put pending: %+v, get pendng: %+v\n", d.putPending, d.getPending)
+	headServerAddr := d.fetchHeadServerAddr()
+	headClient, err := d.getOrDialHeadServer(headServerAddr)
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	tailServerAddr := d.fetchTailServerAddr()
-	client, err := d.getOrDialTailServer(tailServerAddr)
+	tailClient, err := d.getOrDialTailServer(tailServerAddr)
 	if err != nil {
 		log.Fatal(err)
 	}
 	// TODO: mapを使うとobjIDをソートできない
+	for k, v := range d.putPending {
+		delete(d.putPending, k)
+		var objID uint32
+		log.Printf("re send put request: %+v to %s\n", v, tailServerAddr)
+		err := headClient.Call("Server.Put", chainedkv.ServerRequest{
+			ClientID:        d.clientId,
+			Key:             v.Key,
+			Value:           v.Value,
+			CallBackAddress: d.localServerIPPort,
+		}, &objID)
+		if err != nil {
+			log.Fatal(err)
+		}
+		d.putPending[objID] = v
+	}
 	for k, v := range d.getPending {
 		delete(d.getPending, k)
 		var objID uint32
 		log.Printf("re send get request: %+v to %s\n", v, tailServerAddr)
-		err := client.Call("Server.Get", chainedkv.ServerRequest{
+		err := tailClient.Call("Server.Get", chainedkv.ServerRequest{
 			ClientID:        d.clientId,
 			Key:             v.Key,
 			CallBackAddress: d.localServerIPPort,
@@ -272,7 +295,7 @@ func (d *KVS) fetchHeadServerAddr() string {
 	var headAddr string
 	err := d.coordClient.Call("Coord.ResolveHeadAddr", 1, &headAddr)
 	if err != nil {
-		log.Fatal("failed to call:", err)
+		log.Fatal("failed to fetch head addr:", err)
 	}
 	return headAddr
 }
@@ -297,7 +320,7 @@ func (d *KVS) fetchTailServerAddr() string {
 	var tailAddr string
 	err := d.coordClient.Call("Coord.ResolveTailAddr", 1, &tailAddr)
 	if err != nil {
-		log.Fatal("failed to call:", err)
+		log.Fatal("failed to fetch tail addr:", err)
 	}
 	return tailAddr
 }

@@ -144,6 +144,7 @@ func (c *Coord) Start(clientAPIListenAddr string, serverAPIListenAddr string, lo
 
 // rpc implementation
 func (c *Coord) ResolveHeadAddr(hoge int, addr *string) error {
+	log.Println("ResolveHeadAddr")
 	if c.Head == nil {
 		return fmt.Errorf("head is nil")
 	}
@@ -201,7 +202,24 @@ func (c *Coord) JoinNewServer(joiningServer JoiningServer, tailServer *JoinedSer
 	return nil
 }
 
-func (c *Coord) ResolveGid(hoge int, gid *uint64) error {
+func (c *Coord) ResolveHeadGid(hoge int, gid *uint64) error {
+	// TODO: connectionをメンバ変数として持つ
+	// その場合は現在のheadのアドレスと正しいかを比較する
+	log.Printf("receive resolve head gid")
+	client, err := rpc.Dial("tcp", c.Head.ClientListenAddr)
+	if err != nil {
+		return err
+	}
+	var ggid uint64
+	err = client.Call("Server.ResolveGid", hoge, &ggid)
+	if err != nil {
+		return err
+	}
+	*gid = ggid
+	return nil
+}
+
+func (c *Coord) ResolveTailGid(hoge int, gid *uint64) error {
 	// TODO: connectionをメンバ変数として持つ
 	// その場合は現在のtailのアドレスと正しいかを比較する
 	client, err := rpc.Dial("tcp", c.Tail.ClientListenAddr)

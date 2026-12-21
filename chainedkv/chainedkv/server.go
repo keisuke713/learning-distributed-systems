@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/DistributedClocks/tracing"
 )
@@ -158,6 +159,12 @@ type (
 	ReconfigRequest struct {
 		Server *JoinedServer
 	}
+
+	IDSyncRequest struct {
+		Gid      uint64
+		ClientID string
+		Opid     uint32
+	}
 )
 
 var ErrSuccessorDied = errors.New("successor died")
@@ -250,7 +257,7 @@ func (s *Server) Start(serverId uint8, coordAddr string, serverAddr string, serv
 	// 新しくサーバーがジョインすることを通知
 	s.ackLocalAddr = util.AssigLocalAddr()
 	// テスト用にアドレスを固定
-	if serverId == 3 {
+	if serverId == 1 {
 		s.ackLocalAddr = hBeatRemteAddr
 	}
 	joiningServer := JoiningServer{
@@ -282,7 +289,7 @@ func (s *Server) Start(serverId uint8, coordAddr string, serverAddr string, serv
 		AckLocalIPAckLocalPort: s.ackLocalAddr,
 	})
 
-	log.Printf("server_%d start listen kvslib on %s\n", serverId, clientListenAddr)
+	log.Printf("server_%d start listen kvslib on %s, gid: %p\n", serverId, clientListenAddr, &s.gid)
 	return nil
 }
 
@@ -312,7 +319,7 @@ func (s *Server) Put(req ServerRequest, opId *uint32) error {
 		hoge int
 		gid  uint64
 	)
-	err := s.coordClient.Call("Coord.ResolveGid", hoge, &gid)
+	err := s.coordClient.Call("Coord.ResolveTailGid", hoge, &gid)
 	if err != nil {
 		return err
 	}
@@ -328,6 +335,16 @@ func (s *Server) putForward(req ServerRequest, gid uint64, opid uint32) {
 	s.keyValue[req.ClientID][req.Key] = req.Value
 	s.pending[req.ClientID][opid] = true
 	s.hist[req.ClientID][opid] = true
+	// 次のサーバーにリクエストを送る前に死ぬパターン(opid自体は返しているからeventually consistencyの対象)
+	// server側で再処理できないからクライアント側で再送信してもらう
+	// gidは新たに採番されるがtailまで処理が進んでいないからどっちみちtailはputが完了するまでgetはできない
+	// 次のサーバーは新しいopidを採番していないのでクライアントが再度旧head.nextにput requestを送った場合は旧headが採番した結果と同じになる
+	// headから送った文はすでにnextも取り込み済みのため
+	// if s.serverId == 1 {
+	// 	log.Printf("server_%d hang\n", s.serverId)
+	// 	for {
+	// 	}
+	// }
 	if s.nextServerClient != nil {
 		// successor にputの内容を伝える
 		serverReq := ServerServerRequest{
@@ -344,6 +361,13 @@ func (s *Server) putForward(req ServerRequest, gid uint64, opid uint32) {
 		call := s.nextServerClient.Go("Server.ReceivePutRequest", serverReq, &fuga, make(chan *rpc.Call, 1))
 		s.cancel[req.ClientID][opid] = cancel
 		log.Printf("set cancel func: server_%d, cancel map: %+v\n", s.serverId, s.cancel)
+		// 次のサーバーに送ってから死ぬパターン(opid自体は返しているからeventually consistencyの対象)
+		// 次のサーバーにも送られているからそのうちtailから値が返されるはず
+		if s.serverId == 1 {
+			log.Printf("server_%d hang\n", s.serverId)
+			for {
+			}
+		}
 
 		select {
 		case <-ctx.Done():
@@ -366,6 +390,24 @@ func (s *Server) putForward(req ServerRequest, gid uint64, opid uint32) {
 }
 
 func (s *Server) Get(req ServerRequest, opId *uint32) error {
+	// headで処理したputをすでに処理し終わっていることを確認する
+	var headGid uint64 = 0
+	err := s.coordClient.Call("Coord.ResolveHeadGid", 1, &headGid)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("server_%d tail gid: %d, headGid: %d\n", s.serverId, s.gid.Load(), headGid)
+	// case3:例えheadで採番した1がmiddleに来なくて死んでclientが再送してもtailのgetは止まったままになるはず(0のままだから)
+	// そしてtailが新しいputを処理したときにhead,tailのgidが揃うので次に進める
+	for s.gid.Load() < headGid {
+		log.Printf("server_%d tail gid: %d, headGid: %d inside for \n", s.serverId, s.gid.Load(), headGid)
+		time.Sleep(1 * time.Second)
+		err := s.coordClient.Call("Coord.ResolveHeadGid", 1, &headGid)
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
+	log.Printf("server_%d tail gid: %d, headGid: %d, keyvalue: %+v outside for loop \n", s.serverId, s.gid.Load(), headGid, s.keyValue[req.ClientID])
 	log.Printf("server_%d receive get request: %+v\n", s.serverId, req)
 	// まだ一度も値をputしていない場合mapを初期化する
 	if _, ok := s.keyValue[req.ClientID]; !ok {
@@ -380,11 +422,11 @@ func (s *Server) Get(req ServerRequest, opId *uint32) error {
 	gid := s.gid.Load()
 
 	go func(req ServerRequest, gid uint64) {
-		if s.serverId == 3 {
-			log.Printf("server_%d hang tail\n", s.serverId)
-			for {
-			}
-		}
+		// if s.serverId == 3 {
+		// 	log.Printf("server_%d hang tail\n", s.serverId)
+		// 	for {
+		// 	}
+		// }
 		res := ResultStruct{
 			OpId:   s.opID[req.ClientID],
 			GId:    gid,
@@ -409,7 +451,7 @@ func (s *Server) Get(req ServerRequest, opId *uint32) error {
 }
 
 // prev serverからputリクエストを受け取る
-func (s *Server) ReceivePutRequest(req ServerServerRequest, res *uint32) error {
+func (s *Server) ReceivePutRequest(req ServerServerRequest, res *uint64) error {
 	log.Printf("server_%d receive put request: %+v from prev\n", s.serverId, req)
 	if s.prev.ID != req.ServerId {
 		log.Printf("server_%d is not prev server for server_%d\n", req.ServerId, s.serverId)
@@ -435,7 +477,7 @@ func (s *Server) ReceivePutRequest(req ServerServerRequest, res *uint32) error {
 	s.keyValue[req.ClientID][req.Key] = req.Value
 	s.hist[req.ClientID][req.Opid] = true
 	if s.nextServerClient == nil {
-		res := ResultStruct{
+		cres := ResultStruct{
 			OpId:   s.opID[req.ClientID],
 			GId:    req.Gid,
 			Result: req.Value,
@@ -448,23 +490,23 @@ func (s *Server) ReceivePutRequest(req ServerServerRequest, res *uint32) error {
 		}
 		// TODO: hoge変える
 		var hoge int
-		err = client.Call("KVS.ReceiveResult", res, &hoge)
+		err = client.Call("KVS.ReceiveResult", cres, &hoge)
 		if err != nil {
 			log.Fatal("failed to call kvslib: ", err)
 		}
 		log.Printf("receive response: %d from kvslib\n", hoge)
 		// opIDを更新しておかないとGetでも同じ値が採番されてしまうのです。。。
-		if s.serverId == 3 {
-			log.Printf("server_%d hang tail\n", s.serverId)
-			for {
-			}
-		}
+		// if s.serverId == 3 {
+		// 	log.Printf("server_%d hang tail\n", s.serverId)
+		// 	for {
+		// 	}
+		// }
 		return nil
 	}
 	// tailでない時のみpendingに追加する
 	s.pending[req.ClientID][req.Opid] = true
 	// tail以外のサーバーの場合次のサーバーにリクエストを送る
-	var hoge uint32
+	var hoge uint64
 	req.ServerId = s.serverId
 	// TODO: client.Go を使ってキャンセルできるようにする
 	ctx, cancel := context.WithCancelCause(context.TODO())
