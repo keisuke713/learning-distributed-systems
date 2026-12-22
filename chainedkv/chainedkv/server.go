@@ -160,11 +160,10 @@ type (
 		Server *JoinedServer
 	}
 
-	IDSyncRequest struct {
-		Gid      uint64
-		ClientID string
-		Opid     uint32
-	}
+	// IDSyncRes struct {
+	// 	Gid  uint64
+	// 	Opid uint32
+	// }
 )
 
 var ErrSuccessorDied = errors.New("successor died")
@@ -257,7 +256,7 @@ func (s *Server) Start(serverId uint8, coordAddr string, serverAddr string, serv
 	// 新しくサーバーがジョインすることを通知
 	s.ackLocalAddr = util.AssigLocalAddr()
 	// テスト用にアドレスを固定
-	if serverId == 1 {
+	if serverId == 2 {
 		s.ackLocalAddr = hBeatRemteAddr
 	}
 	joiningServer := JoiningServer{
@@ -312,21 +311,28 @@ func (s *Server) Put(req ServerRequest, opId *uint32) error {
 		s.cancel[req.ClientID] = make(map[uint32]context.CancelCauseFunc)
 	}
 
-	s.opID[req.ClientID] += 1
-	*opId = s.opID[req.ClientID]
 	// tail側のgidと同期を行う
 	var (
-		hoge int
-		gid  uint64
+	// hoge int
+	// clientID string
+	// gid  uint64
+	// syncRes IDSyncRes
 	)
-	err := s.coordClient.Call("Coord.ResolveTailGid", hoge, &gid)
-	if err != nil {
-		return err
-	}
-	gid++
-	s.gid.Store(gid)
+	// err := s.coordClient.Call("Coord.SyncID", req.ClientID, &syncRes)
+	// if err != nil {
+	// 	return err
+	// }
+	// gid++
+	// s.gid.Store(gid)
+	s.gid.Add(1)
+	// s.gid.Store(syncRes.Gid)
+	// s.opID[req.ClientID] = syncRes.Opid
 
-	go s.putForward(req, gid, s.opID[req.ClientID])
+	// s.opID[req.ClientID] = syncRes.Opid + 1
+	s.opID[req.ClientID] += 1
+	*opId = s.opID[req.ClientID]
+
+	go s.putForward(req, s.gid.Load(), s.opID[req.ClientID])
 
 	return nil
 }
@@ -363,11 +369,11 @@ func (s *Server) putForward(req ServerRequest, gid uint64, opid uint32) {
 		log.Printf("set cancel func: server_%d, cancel map: %+v\n", s.serverId, s.cancel)
 		// 次のサーバーに送ってから死ぬパターン(opid自体は返しているからeventually consistencyの対象)
 		// 次のサーバーにも送られているからそのうちtailから値が返されるはず
-		if s.serverId == 1 {
-			log.Printf("server_%d hang\n", s.serverId)
-			for {
-			}
-		}
+		// if s.serverId == 1 {
+		// 	log.Printf("server_%d hang\n", s.serverId)
+		// 	for {
+		// 	}
+		// }
 
 		select {
 		case <-ctx.Done():
@@ -422,11 +428,6 @@ func (s *Server) Get(req ServerRequest, opId *uint32) error {
 	gid := s.gid.Load()
 
 	go func(req ServerRequest, gid uint64) {
-		// if s.serverId == 3 {
-		// 	log.Printf("server_%d hang tail\n", s.serverId)
-		// 	for {
-		// 	}
-		// }
 		res := ResultStruct{
 			OpId:   s.opID[req.ClientID],
 			GId:    gid,
@@ -453,6 +454,12 @@ func (s *Server) Get(req ServerRequest, opId *uint32) error {
 // prev serverからputリクエストを受け取る
 func (s *Server) ReceivePutRequest(req ServerServerRequest, res *uint64) error {
 	log.Printf("server_%d receive put request: %+v from prev\n", s.serverId, req)
+	// 2回目のPutリクエストでmiddleが停止するのを再現
+	if s.serverId == 2 && req.Key == "key21" {
+		log.Printf("server_%d hang: req: %+v\n", s.serverId, req)
+		for {
+		}
+	}
 	if s.prev.ID != req.ServerId {
 		log.Printf("server_%d is not prev server for server_%d\n", req.ServerId, s.serverId)
 		return fmt.Errorf("expect server_%d, but got server_%d\n", s.prev.ID, req.ServerId)
@@ -508,7 +515,7 @@ func (s *Server) ReceivePutRequest(req ServerServerRequest, res *uint64) error {
 	// tail以外のサーバーの場合次のサーバーにリクエストを送る
 	var hoge uint64
 	req.ServerId = s.serverId
-	// TODO: client.Go を使ってキャンセルできるようにする
+
 	ctx, cancel := context.WithCancelCause(context.TODO())
 	call := s.nextServerClient.Go("Server.ReceivePutRequest", req, &hoge, make(chan *rpc.Call, 1))
 	s.cancel[req.ClientID][req.Opid] = cancel
@@ -520,7 +527,7 @@ func (s *Server) ReceivePutRequest(req ServerServerRequest, res *uint64) error {
 		if strings.Contains(cause.Error(), ErrSuccessorDied.Error()) {
 			log.Printf("server_%d re send put request forward, req: %+v\n", s.serverId, req)
 			s.ReceivePutRequest(req, res)
-			// caller:putforwardの方でもコールバックをクライアントに二重で送ってしまうためreturnする
+			// caller:ReceivePutRequestの方でもコールバックをクライアントに二重で送ってしまうためreturnする
 			return nil
 		}
 	case c := <-call.Done:
@@ -530,6 +537,8 @@ func (s *Server) ReceivePutRequest(req ServerServerRequest, res *uint64) error {
 	}
 	*res = hoge
 	log.Printf("server_%d receive put response\n", s.serverId)
+	// tailが処理できたことを示すのでpendingから削除する
+	delete(s.pending[req.ClientID], req.Opid)
 
 	return nil
 }
@@ -562,8 +571,15 @@ func (s *Server) ResolveGid(hoge int, gid *uint64) error {
 	return nil
 }
 
+// func (s *Server) SyncID(clientID string, res *IDSyncRes) error {
+// 	log.Println("sync id")
+// 	res.Gid = s.gid.Load()
+// 	res.Opid = s.opID[clientID]
+// 	return nil
+// }
+
 func (s *Server) ReconfigPrevServer(req ReconfigRequest, hoge *int) error {
-	log.Printf("replace prev server: %+v with %+v\n", s.prev, req.Server)
+	log.Printf("self: %+v: replace prev server: %+v with %+v\n", s, s.prev, req.Server)
 	s.prev = req.Server
 	*hoge = 1
 
@@ -572,7 +588,7 @@ func (s *Server) ReconfigPrevServer(req ReconfigRequest, hoge *int) error {
 }
 
 func (s *Server) ReconfigNextServer(req ReconfigRequest, hoge *int) error {
-	log.Printf("replace next server: %+v with %+v\n", s.next, req.Server)
+	log.Printf("self: %+v: replace next server: %+v with %+v\n", s, s.next, req.Server)
 	s.next = req.Server
 	*hoge = 1
 
@@ -618,6 +634,7 @@ func (s *Server) ReconfigPendingRequest(hoge string, fuga *int) error {
 				// すでにhistに存在しているものなのでpendingとして持っておく必要はない
 				delete(s.pending[clientID], opid)
 				cancel := s.cancel[clientID][opid]
+				delete(s.cancel[clientID], opid)
 				cancel(ErrSuccessorDied)
 			}
 		}
@@ -631,5 +648,33 @@ func (s *Server) ReconfigPendingRequest(hoge string, fuga *int) error {
 	// 	}
 	// }
 	log.Printf("server_%d pending: %+v, hist: %+v\n", s.serverId, s.pending, s.hist)
+	return nil
+}
+
+// 故障サーバーがprevから受け取ったがnextに送れていないものを整理する
+// nextのhistを受け取る
+// nextのhistになくてprevのpendingだけにあるものが再送信対象なので
+// 一度キャンセルして、ReceivePutRequest内で再送信するようする
+func (s *Server) ResolveUnsentRequest(req map[string]map[uint32]bool, hoge *int) error {
+	log.Printf("ResolveUnsentRequest: server_%d s.pending: %+v, next: %+v\n", s.serverId, s.pending, req)
+	for clientID, keyValue := range s.pending {
+		hist := req[clientID]
+		for opid, _ := range keyValue {
+			if _, ok := hist[opid]; !ok {
+				delete(s.pending[clientID], opid)
+				cancel := s.cancel[clientID][opid]
+				delete(s.cancel[clientID], opid)
+				// 死んだサーバーへの送信をキャンセル
+				cancel(ErrSuccessorDied)
+			}
+		}
+	}
+	*hoge = 1
+	return nil
+}
+
+// 自身では処理したがtailから返ってきていないものを返す
+func (s *Server) Hist(hoge int, pending *map[string]map[uint32]bool) error {
+	*pending = s.hist
 	return nil
 }

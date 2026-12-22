@@ -333,6 +333,30 @@ func (c *Coord) fcheckStart(hBeatRemoteAddr string, serverId uint8) {
 
 				log.Printf("reconfig server result: %+v\n", c.linkedServer)
 
+				// middle serverが死んだ時のpendingの整理
+				if prevServer != nil && nextServer != nil {
+					// 死んだノードをprevとして持つノードの更新
+					nextClient, err := rpc.Dial("tcp", nextServer.ServerListenAddr)
+					if err != nil {
+						log.Fatal(err)
+					}
+					var nextPending map[string]map[uint32]bool
+					err = nextClient.Call("Server.Hist", 1, &nextPending)
+					if err != nil {
+						log.Fatal(err)
+					}
+					// ServerListenAddr を使って通知を行う、必要な情報は次のnext
+					prevClient, err := rpc.Dial("tcp", prevServer.ServerListenAddr)
+					if err != nil {
+						log.Fatal(err)
+					}
+					var hoge int
+					err = prevClient.Call("Server.ResolveUnsentRequest", nextPending, &hoge)
+					if err != nil {
+						log.Fatal(err)
+					}
+				}
+
 				// kvslibに対して通知を送る、現在の実装はkvslibからリクエストを送るたびにcoordにheeaとtailを問い合わせているから
 				// どのサーバーが死んだかは伝えないが、再送信が必要なので通知を行う
 				// sorry coord_configに使えそうなのがなかったので一旦ベタ書き
