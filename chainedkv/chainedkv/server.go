@@ -160,10 +160,11 @@ type (
 		Server *JoinedServer
 	}
 
-	// IDSyncRes struct {
-	// 	Gid  uint64
-	// 	Opid uint32
-	// }
+	IDSyncRes struct {
+		Gid      uint64
+		ClientId string
+		Opid     uint32
+	}
 )
 
 var ErrSuccessorDied = errors.New("successor died")
@@ -255,10 +256,10 @@ func (s *Server) Start(serverId uint8, coordAddr string, serverAddr string, serv
 	s.coordClient = client
 	// 新しくサーバーがジョインすることを通知
 	s.ackLocalAddr = util.AssigLocalAddr()
-	// テスト用にアドレスを固定
-	if serverId == 2 {
-		s.ackLocalAddr = hBeatRemteAddr
-	}
+	// // テスト用にアドレスを固定
+	// if serverId == 2 {
+	// 	s.ackLocalAddr = hBeatRemteAddr
+	// }
 	joiningServer := JoiningServer{
 		s.serverId,
 		clientListenAddr,
@@ -311,24 +312,7 @@ func (s *Server) Put(req ServerRequest, opId *uint32) error {
 		s.cancel[req.ClientID] = make(map[uint32]context.CancelCauseFunc)
 	}
 
-	// tail側のgidと同期を行う
-	var (
-	// hoge int
-	// clientID string
-	// gid  uint64
-	// syncRes IDSyncRes
-	)
-	// err := s.coordClient.Call("Coord.SyncID", req.ClientID, &syncRes)
-	// if err != nil {
-	// 	return err
-	// }
-	// gid++
-	// s.gid.Store(gid)
 	s.gid.Add(1)
-	// s.gid.Store(syncRes.Gid)
-	// s.opID[req.ClientID] = syncRes.Opid
-
-	// s.opID[req.ClientID] = syncRes.Opid + 1
 	s.opID[req.ClientID] += 1
 	*opId = s.opID[req.ClientID]
 
@@ -428,6 +412,17 @@ func (s *Server) Get(req ServerRequest, opId *uint32) error {
 	s.gid.Add(1)
 	gid := s.gid.Load()
 
+	var hoge int
+	// head側のidを更新しないと今後putリクエストが来たときにすでにget側で採番したidを使われてしまう
+	err = s.coordClient.Call("Coord.SyncID", IDSyncRes{
+		s.gid.Load(),
+		req.ClientID,
+		s.opID[req.ClientID],
+	}, &hoge)
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	go func(req ServerRequest, gid uint64) {
 		// opidを採番した後に止まることを再現
 		// if s.serverId == 3 {
@@ -462,11 +457,11 @@ func (s *Server) Get(req ServerRequest, opId *uint32) error {
 func (s *Server) ReceivePutRequest(req ServerServerRequest, res *uint64) error {
 	log.Printf("server_%d receive put request: %+v from prev\n", s.serverId, req)
 	// 2回目のPutリクエストでmiddleが停止するのを再現
-	if s.serverId == 2 && req.Key == "key21" {
-		log.Printf("server_%d hang: req: %+v\n", s.serverId, req)
-		for {
-		}
-	}
+	// if s.serverId == 2 && req.Key == "key21" {
+	// 	log.Printf("server_%d hang: req: %+v\n", s.serverId, req)
+	// 	for {
+	// 	}
+	// }
 	if s.prev.ID != req.ServerId {
 		log.Printf("server_%d is not prev server for server_%d\n", req.ServerId, s.serverId)
 		return fmt.Errorf("expect server_%d, but got server_%d\n", s.prev.ID, req.ServerId)
@@ -584,12 +579,13 @@ func (s *Server) ResolveGid(hoge int, gid *uint64) error {
 	return nil
 }
 
-// func (s *Server) SyncID(clientID string, res *IDSyncRes) error {
-// 	log.Println("sync id")
-// 	res.Gid = s.gid.Load()
-// 	res.Opid = s.opID[clientID]
-// 	return nil
-// }
+// tailがgetリクエストを受け取った時にhead側のidも更新する
+func (s *Server) SyncID(ids IDSyncRes, hoge *int) error {
+	log.Println("sync id")
+	s.gid.Store(ids.Gid)
+	s.opID[ids.ClientId] = ids.Opid
+	return nil
+}
 
 func (s *Server) ReconfigPrevServer(req ReconfigRequest, hoge *int) error {
 	log.Printf("self: %+v: replace prev server: %+v with %+v\n", s, s.prev, req.Server)

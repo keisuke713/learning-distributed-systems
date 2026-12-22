@@ -235,6 +235,21 @@ func (c *Coord) ResolveTailGid(hoge int, gid *uint64) error {
 	return nil
 }
 
+func (c *Coord) SyncID(ids IDSyncRes, hoge *int) error {
+	// TODO: connectionをメンバ変数として持つ
+	// その場合は現在のheadのアドレスと正しいかを比較する
+	log.Printf("receive resolve head gid")
+	client, err := rpc.Dial("tcp", c.Head.ClientListenAddr)
+	if err != nil {
+		return err
+	}
+	err = client.Call("Server.SyncID", ids, &hoge)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
 // fcheckスタート
 func (c *Coord) fcheckStart(hBeatRemoteAddr string, serverId uint8) {
 	ackLocalAddr := util.AssigLocalAddr()
