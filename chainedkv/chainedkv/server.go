@@ -199,7 +199,7 @@ type Server struct {
 	ackLocalAddr string
 
 	// 自身にはリクエストが来ているがtailがまだ処理していないリクエスト
-	pending map[string]map[uint32]bool
+	sent map[string]map[uint32]bool
 	// 自身がすでに処理したリクエスト
 	hist map[string]map[uint32]bool
 	// clientごとにkervalueを持つ
@@ -213,7 +213,7 @@ func NewServer() *Server {
 		keyValue:     make(map[string]map[string]string),
 		opID:         make(map[string]uint32),
 		clientClient: make(map[string]*rpc.Client),
-		pending:      make(map[string]map[uint32]bool),
+		sent:         make(map[string]map[uint32]bool),
 		hist:         make(map[string]map[uint32]bool),
 		cancel:       make(map[string]map[uint32]context.CancelCauseFunc),
 	}
@@ -301,8 +301,8 @@ func (s *Server) Put(req ServerRequest, opId *uint32) error {
 	if _, ok := s.keyValue[req.ClientID]; !ok {
 		s.keyValue[req.ClientID] = make(map[string]string)
 	}
-	if _, ok := s.pending[req.ClientID]; !ok {
-		s.pending[req.ClientID] = make(map[uint32]bool)
+	if _, ok := s.sent[req.ClientID]; !ok {
+		s.sent[req.ClientID] = make(map[uint32]bool)
 	}
 	if _, ok := s.hist[req.ClientID]; !ok {
 		s.hist[req.ClientID] = make(map[uint32]bool)
@@ -339,7 +339,7 @@ func (s *Server) Put(req ServerRequest, opId *uint32) error {
 
 func (s *Server) putForward(req ServerRequest, gid uint64, opid uint32) {
 	s.keyValue[req.ClientID][req.Key] = req.Value
-	s.pending[req.ClientID][opid] = true
+	s.sent[req.ClientID][opid] = true
 	s.hist[req.ClientID][opid] = true
 	// 次のサーバーにリクエストを送る前に死ぬパターン(opid自体は返しているからeventually consistencyの対象)
 	// server側で再処理できないからクライアント側で再送信してもらう
@@ -391,11 +391,12 @@ func (s *Server) putForward(req ServerRequest, gid uint64, opid uint32) {
 			}
 		}
 	}
-	// tail->others を介してレスポンスが来たのでpendingから削除
-	delete(s.pending[req.ClientID], opid)
+	// tail->others を介してレスポンスが来たのでsentから削除
+	delete(s.sent[req.ClientID], opid)
 }
 
 func (s *Server) Get(req ServerRequest, opId *uint32) error {
+	log.Printf("server_%d receive get req: %+v\n", s.serverId, req)
 	// headで処理したputをすでに処理し終わっていることを確認する
 	var headGid uint64 = 0
 	err := s.coordClient.Call("Coord.ResolveHeadGid", 1, &headGid)
@@ -428,6 +429,12 @@ func (s *Server) Get(req ServerRequest, opId *uint32) error {
 	gid := s.gid.Load()
 
 	go func(req ServerRequest, gid uint64) {
+		// opidを採番した後に止まることを再現
+		// if s.serverId == 3 {
+		// 	log.Printf("server_%d hang tail\n", s.serverId)
+		// 	for {
+		// 	}
+		// }
 		res := ResultStruct{
 			OpId:   s.opID[req.ClientID],
 			GId:    gid,
@@ -468,8 +475,8 @@ func (s *Server) ReceivePutRequest(req ServerServerRequest, res *uint64) error {
 	if _, ok := s.keyValue[req.ClientID]; !ok {
 		s.keyValue[req.ClientID] = make(map[string]string)
 	}
-	if _, ok := s.pending[req.ClientID]; !ok {
-		s.pending[req.ClientID] = make(map[uint32]bool)
+	if _, ok := s.sent[req.ClientID]; !ok {
+		s.sent[req.ClientID] = make(map[uint32]bool)
 	}
 	if _, ok := s.hist[req.ClientID]; !ok {
 		s.hist[req.ClientID] = make(map[uint32]bool)
@@ -502,7 +509,7 @@ func (s *Server) ReceivePutRequest(req ServerServerRequest, res *uint64) error {
 			log.Fatal("failed to call kvslib: ", err)
 		}
 		log.Printf("receive response: %d from kvslib\n", hoge)
-		// opIDを更新しておかないとGetでも同じ値が採番されてしまうのです。。。
+		// // opIDを更新しておかないとGetでも同じ値が採番されてしまうのです。。。
 		// if s.serverId == 3 {
 		// 	log.Printf("server_%d hang tail\n", s.serverId)
 		// 	for {
@@ -510,8 +517,8 @@ func (s *Server) ReceivePutRequest(req ServerServerRequest, res *uint64) error {
 		// }
 		return nil
 	}
-	// tailでない時のみpendingに追加する
-	s.pending[req.ClientID][req.Opid] = true
+	// tailでない時のみsentに追加する
+	s.sent[req.ClientID][req.Opid] = true
 	// tail以外のサーバーの場合次のサーバーにリクエストを送る
 	var hoge uint64
 	req.ServerId = s.serverId
@@ -520,6 +527,12 @@ func (s *Server) ReceivePutRequest(req ServerServerRequest, res *uint64) error {
 	call := s.nextServerClient.Go("Server.ReceivePutRequest", req, &hoge, make(chan *rpc.Call, 1))
 	s.cancel[req.ClientID][req.Opid] = cancel
 	log.Printf("set cancel func: server_%d, cancel map: %+v\n", s.serverId, s.cancel)
+	// // tailに送った後に死ぬ
+	// if s.serverId == 2 && req.Key == "key21" {
+	// 	log.Printf("server_%d hang: req: %+v\n", s.serverId, req)
+	// 	for {
+	// 	}
+	// }
 	select {
 	case <-ctx.Done():
 		cause := context.Cause(ctx)
@@ -537,8 +550,8 @@ func (s *Server) ReceivePutRequest(req ServerServerRequest, res *uint64) error {
 	}
 	*res = hoge
 	log.Printf("server_%d receive put response\n", s.serverId)
-	// tailが処理できたことを示すのでpendingから削除する
-	delete(s.pending[req.ClientID], req.Opid)
+	// tailが処理できたことを示すのでsentから削除する
+	delete(s.sent[req.ClientID], req.Opid)
 
 	return nil
 }
@@ -625,43 +638,35 @@ func (s *Server) initNextServerClient() {
 // tailに送ったけど返ってきていないリクエストの整理をする
 // head[1, 2, 3] -> middle[1, 2] -> tail[1]
 
-// pendingにもhistにもあるものがtailに送ったけどレスポンスが来ていないもの
-func (s *Server) ReconfigPendingRequest(hoge string, fuga *int) error {
-	log.Printf("server_%d pending: %+v, hist: %+v, cancel: %+v\n", s.serverId, s.pending, s.hist, s.cancel)
+// sentにもhistにもあるものがtailに送ったけどレスポンスが来ていないもの
+func (s *Server) ReconfigSentRequest(hoge string, fuga *int) error {
+	log.Printf("server_%d sent: %+v, hist: %+v, cancel: %+v\n", s.serverId, s.sent, s.hist, s.cancel)
 	for clientID, keyValue := range s.hist {
-		for opid := range s.pending[clientID] {
+		for opid := range s.sent[clientID] {
 			if _, ok := keyValue[opid]; ok {
-				// すでにhistに存在しているものなのでpendingとして持っておく必要はない
-				delete(s.pending[clientID], opid)
+				// すでにhistに存在しているものなのでsentとして持っておく必要はない
+				delete(s.sent[clientID], opid)
 				cancel := s.cancel[clientID][opid]
 				delete(s.cancel[clientID], opid)
 				cancel(ErrSuccessorDied)
 			}
 		}
 	}
-	// // 新tailがpendingを整理して一つずつprevにレスポンスを送っていくからここ要らないかも
-	// if s.prevServerClient != nil {
-	// 	var piyo int
-	// 	err := s.prevServerClient.Call("Server.ReconfigPendingRequest", "", &piyo)
-	// 	if err != nil {
-	// 		log.Fatal(err)
-	// 	}
-	// }
-	log.Printf("server_%d pending: %+v, hist: %+v\n", s.serverId, s.pending, s.hist)
+	log.Printf("server_%d sent: %+v, hist: %+v\n", s.serverId, s.sent, s.hist)
 	return nil
 }
 
 // 故障サーバーがprevから受け取ったがnextに送れていないものを整理する
 // nextのhistを受け取る
-// nextのhistになくてprevのpendingだけにあるものが再送信対象なので
+// nextのhistになくてprevのsentだけにあるものが再送信対象なので
 // 一度キャンセルして、ReceivePutRequest内で再送信するようする
 func (s *Server) ResolveUnsentRequest(req map[string]map[uint32]bool, hoge *int) error {
-	log.Printf("ResolveUnsentRequest: server_%d s.pending: %+v, next: %+v\n", s.serverId, s.pending, req)
-	for clientID, keyValue := range s.pending {
+	log.Printf("ResolveUnsentRequest: server_%d s.sent: %+v, next: %+v\n", s.serverId, s.sent, req)
+	for clientID, keyValue := range s.sent {
 		hist := req[clientID]
 		for opid, _ := range keyValue {
 			if _, ok := hist[opid]; !ok {
-				delete(s.pending[clientID], opid)
+				delete(s.sent[clientID], opid)
 				cancel := s.cancel[clientID][opid]
 				delete(s.cancel[clientID], opid)
 				// 死んだサーバーへの送信をキャンセル
@@ -674,7 +679,7 @@ func (s *Server) ResolveUnsentRequest(req map[string]map[uint32]bool, hoge *int)
 }
 
 // 自身では処理したがtailから返ってきていないものを返す
-func (s *Server) Hist(hoge int, pending *map[string]map[uint32]bool) error {
-	*pending = s.hist
+func (s *Server) Hist(hoge int, sent *map[string]map[uint32]bool) error {
+	*sent = s.hist
 	return nil
 }

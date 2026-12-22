@@ -325,7 +325,7 @@ func (c *Coord) fcheckStart(hBeatRemoteAddr string, serverId uint8) {
 
 					var hoge int
 					// pending(tail から返信が来ていないもの)のうちすでに自身が持っている内容のものを削除する
-					err = prevClient.Call("Server.ReconfigPendingRequest", "", &hoge)
+					err = prevClient.Call("Server.ReconfigSentRequest", "", &hoge)
 					if err != nil {
 						log.Fatal(err)
 					}
