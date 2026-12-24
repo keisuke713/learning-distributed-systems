@@ -23,17 +23,17 @@ func main() {
 	})
 
 	serverIPPort := []string{"127.0.0.1:1236", "127.0.0.1:12366"}
-	for i := 0; i < 1; i++ {
+	client := kvslib.NewKVS()
+	clientID := "client01"
+	notifCh, err := client.Start(tracer, clientID, config.CoordIPPort, config.LocalCoordIPPort, serverIPPort[0], config.LocalTailServerIPPort, config.ChCapacity)
+	util.CheckErr(err, "Error starting kvslib: %v\n", err)
+	for i := 0; i < 2; i++ {
 		if i > 0 {
 			time.Sleep(1 * time.Second)
 		}
 		go func(config chainedkv.ClientConfig, i int) {
-			clientID := "client0" + strconv.Itoa(i)
 			key := "key2" + strconv.Itoa(i)
 			val := "value2" + strconv.Itoa(i)
-			client := kvslib.NewKVS()
-			notifCh, err := client.Start(tracer, clientID, config.CoordIPPort, config.LocalCoordIPPort, serverIPPort[i], config.LocalTailServerIPPort, config.ChCapacity)
-			util.CheckErr(err, "Error starting kvslib: %v\n", err)
 
 			// Put a key-value pair
 			op, err := client.Put(tracer, clientID, key, val)
@@ -50,8 +50,9 @@ func main() {
 				result := <-notifCh
 				log.Printf("receive result: %+v in %d\n", result, i)
 			}
-			client.Stop()
+			// client.Stop()
 		}(config, i)
 	}
+	// client.Stop()
 	<-make(chan int)
 }

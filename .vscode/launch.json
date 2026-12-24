@@ -9,7 +9,7 @@
             "type": "go",
             "request": "launch",
             "mode": "debug",
-            "program": "${workspaceFolder}/nim/main.go"
+            "program": "${workspaceFolder}/chainedkv/cmd/client/main.go"
         }
     ]
 }

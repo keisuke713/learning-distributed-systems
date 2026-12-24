@@ -315,6 +315,7 @@ func (s *Server) Put(req ServerRequest, opId *uint32) error {
 	s.gid.Add(1)
 	s.opID[req.ClientID] += 1
 	*opId = s.opID[req.ClientID]
+	log.Printf("server_%d gid: %d opid: %d\n", s.serverId, s.gid.Load(), s.opID[req.ClientID])
 
 	go s.putForward(req, s.gid.Load(), s.opID[req.ClientID])
 
@@ -353,6 +354,8 @@ func (s *Server) putForward(req ServerRequest, gid uint64, opid uint32) {
 		log.Printf("set cancel func: server_%d, cancel map: %+v\n", s.serverId, s.cancel)
 		// 次のサーバーに送ってから死ぬパターン(opid自体は返しているからeventually consistencyの対象)
 		// 次のサーバーにも送られているからそのうちtailから値が返されるはず
+		// 例えここで死んでも問題ないopidはすでに返しているし実際の値はtailから返される
+		// ここで処理が止まるとmiddleは送信完了できずハングする可能性もあるが最終的にクライアントにレスポンスを返すところではないので影響なし
 		// if s.serverId == 1 {
 		// 	log.Printf("server_%d hang\n", s.serverId)
 		// 	for {
@@ -380,6 +383,10 @@ func (s *Server) putForward(req ServerRequest, gid uint64, opid uint32) {
 }
 
 func (s *Server) Get(req ServerRequest, opId *uint32) error {
+	// 複数getリクエストが同時に来たときにopidが正しく更新されない
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	log.Printf("server_%d receive get req: %+v\n", s.serverId, req)
 	// headで処理したputをすでに処理し終わっていることを確認する
 	var headGid uint64 = 0
@@ -398,7 +405,7 @@ func (s *Server) Get(req ServerRequest, opId *uint32) error {
 			log.Fatal(err)
 		}
 	}
-	log.Printf("server_%d tail gid: %d, headGid: %d, keyvalue: %+v outside for loop \n", s.serverId, s.gid.Load(), headGid, s.keyValue[req.ClientID])
+	log.Printf("server_%d tail gid: %d, headGid: %d, keyvalue: %+v, opid: %d outside for loop \n", s.serverId, s.gid.Load(), headGid, s.keyValue[req.ClientID], s.opID[req.ClientID])
 	log.Printf("server_%d receive get request: %+v\n", s.serverId, req)
 	// まだ一度も値をputしていない場合mapを初期化する
 	if _, ok := s.keyValue[req.ClientID]; !ok {
@@ -412,24 +419,15 @@ func (s *Server) Get(req ServerRequest, opId *uint32) error {
 	s.gid.Add(1)
 	gid := s.gid.Load()
 
-	var hoge int
-	// head側のidを更新しないと今後putリクエストが来たときにすでにget側で採番したidを使われてしまう
-	err = s.coordClient.Call("Coord.SyncID", IDSyncRes{
-		s.gid.Load(),
-		req.ClientID,
-		s.opID[req.ClientID],
-	}, &hoge)
-	if err != nil {
-		log.Fatal(err)
-	}
-
 	go func(req ServerRequest, gid uint64) {
 		// opidを採番した後に止まることを再現
-		// if s.serverId == 3 {
-		// 	log.Printf("server_%d hang tail\n", s.serverId)
+		// opidを採番して一度クライアントに返しておかないとクライアント側は再送信できない
+		// if s.serverId == 3 && req.Key == "key21" {
+		// 	log.Printf("server_%d hang: req: %+v\n", s.serverId, req)
 		// 	for {
 		// 	}
 		// }
+
 		res := ResultStruct{
 			OpId:   s.opID[req.ClientID],
 			GId:    gid,
@@ -447,6 +445,19 @@ func (s *Server) Get(req ServerRequest, opId *uint32) error {
 		if err != nil {
 			log.Fatal("failed to call kvslib: ", err)
 		}
+		// 実際にクライアントに結果を送信できた後で更新する
+		// そうしないとhead側のidが実際より一つ大きいままでGetリクエストが進まない
+		// 例えばputでお互い1になる、getがtailが1増やしてheadと同期した後死ぬ、get再送信
+		// これだとheadが2でtailが1のままハングしてしまう
+		// head側のidを更新しないと今後putリクエストが来たときにすでにget側で採番したidを使われてしまう
+		err = s.coordClient.Call("Coord.SyncID", IDSyncRes{
+			s.gid.Load(),
+			req.ClientID,
+			s.opID[req.ClientID],
+		}, &hoge)
+		if err != nil {
+			log.Fatal(err)
+		}
 		log.Printf("receive response: %d from kvslib\n", hoge)
 	}(req, gid)
 
@@ -457,6 +468,7 @@ func (s *Server) Get(req ServerRequest, opId *uint32) error {
 func (s *Server) ReceivePutRequest(req ServerServerRequest, res *uint64) error {
 	log.Printf("server_%d receive put request: %+v from prev\n", s.serverId, req)
 	// 2回目のPutリクエストでmiddleが停止するのを再現
+	// 送信前なので後ほどhead->tailに再送信がされる
 	// if s.serverId == 2 && req.Key == "key21" {
 	// 	log.Printf("server_%d hang: req: %+v\n", s.serverId, req)
 	// 	for {
@@ -504,12 +516,13 @@ func (s *Server) ReceivePutRequest(req ServerServerRequest, res *uint64) error {
 			log.Fatal("failed to call kvslib: ", err)
 		}
 		log.Printf("receive response: %d from kvslib\n", hoge)
-		// // opIDを更新しておかないとGetでも同じ値が採番されてしまうのです。。。
-		// if s.serverId == 3 {
-		// 	log.Printf("server_%d hang tail\n", s.serverId)
-		// 	for {
-		// 	}
-		// }
+		// opIDを更新しておかないとGetでも同じ値が採番されてしまうのです。。。
+		// すでにmiddle側は更新されているのでtailがここで死んでも問題なし(tailの内容はmiddleのサブセットだから)
+		if s.serverId == 3 {
+			log.Printf("server_%d hang tail\n", s.serverId)
+			for {
+			}
+		}
 		return nil
 	}
 	// tailでない時のみsentに追加する
@@ -523,6 +536,7 @@ func (s *Server) ReceivePutRequest(req ServerServerRequest, res *uint64) error {
 	s.cancel[req.ClientID][req.Opid] = cancel
 	log.Printf("set cancel func: server_%d, cancel map: %+v\n", s.serverId, s.cancel)
 	// // tailに送った後に死ぬ
+	// // すでに送信後なのでtailがクライアントにバリューを送ってくれる、問題なし
 	// if s.serverId == 2 && req.Key == "key21" {
 	// 	log.Printf("server_%d hang: req: %+v\n", s.serverId, req)
 	// 	for {
@@ -581,7 +595,7 @@ func (s *Server) ResolveGid(hoge int, gid *uint64) error {
 
 // tailがgetリクエストを受け取った時にhead側のidも更新する
 func (s *Server) SyncID(ids IDSyncRes, hoge *int) error {
-	log.Println("sync id")
+	log.Printf("server_%d: sync id: ids: %+v\n", s.serverId, ids)
 	s.gid.Store(ids.Gid)
 	s.opID[ids.ClientId] = ids.Opid
 	return nil
