@@ -57,6 +57,9 @@ type StartStruct struct {
 }
 
 var (
+	// TODO:グローバルにおくと一つのノードの監視が止まる段階で全てのノードの監視が止まってしまう
+	// だが関数内で定義するとStop()内で使えない
+	// 現状は指定した回数タイムアウトすると自動で終了するからクライアント側でstopする必要がない
 	ctx, cancel = context.WithCancel(context.TODO())
 )
 
@@ -104,7 +107,10 @@ func Start(arg StartStruct) (notifyCh <-chan FailureDetected, err error) {
 					log.Fatalf("Failed to encode ack message: %v", err)
 				}
 
-				if n := rand.Intn(5); n < 5 {
+				// レスポンスが速すぎるとログが追えなくなるので2sec待つ
+				time.Sleep(2 * time.Second)
+				// テスト用に特定のアドレスからの返答を遅延させる
+				if n := rand.Intn(5); serverAddr.String() == "127.0.0.1:65535" && n < 5 {
 					log.Print("Simulating intentional delay for testing purposes...")
 					time.Sleep(20 * time.Second)
 				}
